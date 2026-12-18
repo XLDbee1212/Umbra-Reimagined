@@ -356,6 +356,7 @@ pub fn with_extra<T>(label: &str, f: impl FnOnce(&FrameBuffer) -> T) -> Option<T
 fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
     let hwnd = HWND(slot.hwnd as *mut core::ffi::c_void);
     let mut capture: Option<Capture> = None;
+    let mut backdrop: Option<BackdropGrabber> = None;
     let mut failures = 0u32;
     // Snapshot mode: one still per placement, then capturable (like Settings). An extra dock's is a band along its whole
     // edge, so a clock or a track title that resizes the dock reuses it. `snapped`: the screen region it holds.
@@ -402,9 +403,9 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
             }
         }
         // Excluded only while its live glass is on screen (see the module notes on NVIDIA capture).
-        // Extra docks in capture-visible mode stay `WDA_NONE` and mirror an adjacent live strip instead of freezing.
-        let mirror = snap && !overlay;
-        let want_exclude = active && !mirror;
+        // Extra docks in capture-visible mode stay `WDA_NONE` and capture the real wallpaper / underlying windows live.
+        let live_backdrop = snap && !overlay;
+        let want_exclude = active && !live_backdrop;
         if set_affinity(slot.hwnd, if want_exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }) && want_exclude {
             // DWM applies the exclusion on a later composition: a capture now would still contain the dock.
             capture = None;
@@ -416,6 +417,26 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
             continue;
         }
         let rect = *slot.rect.lock();
+        if live_backdrop {
+            capture = None;
+            let started = Instant::now();
+            let force = slot.force.load(Ordering::SeqCst);
+            let own_pid = std::process::id();
+            if let Ok(seq) = grab_backdrop_once(&mut backdrop, &rect, &slot.frame, own_pid) {
+                if force {
+                    let placed = slot.rect.lock();
+                    slot.force.store(*placed != rect, Ordering::SeqCst);
+                }
+                if let Some(seq) = seq {
+                    notify(&label, "glass:frame", seq);
+                }
+            }
+            let budget = Duration::from_millis(1000 / if crate::win32::os::eco() { ECO_MAX_FPS } else { MAX_FPS });
+            if let Some(rest) = budget.checked_sub(started.elapsed()) {
+                std::thread::sleep(rest);
+            }
+            continue;
+        }
         let (cx, cy) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
         if capture.as_ref().is_none_or(|c| !contains_point(&c.desktop, cx, cy)) {
             match Capture::create(&rect) {
@@ -437,7 +458,6 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
             std::thread::sleep(Duration::from_millis(200));
             continue;
         };
-        let (sample, axis) = if mirror { mirror_sample_rect(&local, &cap.desktop) } else { (local, MirrorAxis::None) };
         let started = Instant::now();
         let force = slot.force.load(Ordering::SeqCst);
         let screen = cap.screen.clone();
@@ -468,9 +488,9 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
             }
         };
         if let Some(texture) = &frame.texture {
-            let watch = if mirror { sample } else { cap.dock_read.map_or(local, |read| union(&read, &local)) };
+            let watch = cap.dock_read.map_or(local, |read| union(&read, &local));
             if force || frame.changed(&watch) || (frame.presented() && cap.read_at.elapsed() >= STALE_READ) {
-                if let Ok(seq) = cap.read_region_from(texture, &local, &sample, axis, inner_rect(&local, &pill), 0, &slot.frame) {
+                if let Ok(seq) = cap.read_region(texture, &local, inner_rect(&local, &pill), 0, &slot.frame) {
                     cap.dock_read = Some(local);
                     cap.read_at = Instant::now();
                     if force {
@@ -540,39 +560,313 @@ fn inflate(rect: &RECT, by: i32) -> RECT {
     RECT { left: rect.left - by, top: rect.top - by, right: rect.right + by, bottom: rect.bottom + by }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MirrorAxis {
-    None,
-    FlipY,
-    FlipX,
+/// Core strip of the dock closest to its screen edge (excluding wave headroom above the bar), used to detect
+/// whether any non-reserved app window actually extends behind the dock itself.
+fn dock_core_band(pill: &RECT, monitor: &RECT) -> RECT {
+    let pw = pill.right - pill.left;
+    let ph = pill.bottom - pill.top;
+    if pw >= ph {
+        let band = ph.min(56).max(8);
+        if pill.top + pill.bottom >= monitor.top + monitor.bottom {
+            RECT { left: pill.left, top: (pill.bottom - band).max(pill.top), right: pill.right, bottom: pill.bottom }
+        } else {
+            RECT { left: pill.left, top: pill.top, right: pill.right, bottom: (pill.top + band).min(pill.bottom) }
+        }
+    } else {
+        let band = pw.min(56).max(8);
+        if pill.left + pill.right >= monitor.left + monitor.right {
+            RECT { left: (pill.right - band).max(pill.left), top: pill.top, right: pill.right, bottom: pill.bottom }
+        } else {
+            RECT { left: pill.left, top: pill.top, right: (pill.left + band).min(pill.right), bottom: pill.bottom }
+        }
+    }
 }
 
-/// Clearance beyond the padded dock region when sampling the live desktop under `WDA_NONE`, keeping outside-the-dock
-/// lyrics and wave crests out of the reflected glass backdrop.
-const MIRROR_CLEAR_PX: i32 = 56;
+/// Reusable offscreen 32-bit BGRA DIB used in `Visible in captures` (`WDA_NONE`) mode to grab the real live
+/// desktop wallpaper (`WorkerW` / `Progman`, including animated Wallpaper Engine) and any window behind the dock
+/// via `PrintWindow(PW_RENDERFULLCONTENT)` without excluding the dock from OBS/Discord or capturing the dock itself.
+struct BackdropGrabber {
+    dc: windows::Win32::Graphics::Gdi::HDC,
+    bmp: windows::Win32::Graphics::Gdi::HBITMAP,
+    old: windows::Win32::Graphics::Gdi::HGDIOBJ,
+    bits: *const u8,
+    w: u32,
+    h: u32,
+    /// Cached wallpaper host (`WorkerW` or `Progman`) and when we last verified it.
+    wallpaper: Option<(HWND, Instant)>,
+}
 
-/// Choose an equal-sized output-local strip strictly outside `local` and mirror across the touching edge so
-/// `Visible in captures` updates live over animated wallpapers and windows without self-capture feedback.
-fn mirror_sample_rect(local: &RECT, desktop: &RECT) -> (RECT, MirrorAxis) {
-    let dw = (desktop.right - desktop.left).max(1);
-    let dh = (desktop.bottom - desktop.top).max(1);
-    let w = (local.right - local.left).clamp(1, dw);
-    let h = (local.bottom - local.top).clamp(1, dh);
-    if w >= h {
-        let top = if local.top + local.bottom >= dh {
-            (local.top - MIRROR_CLEAR_PX - h).max(0)
-        } else {
-            (local.bottom + MIRROR_CLEAR_PX).min((dh - h).max(0))
-        };
-        (RECT { left: local.left, top, right: local.left + w, bottom: top + h }, MirrorAxis::FlipY)
-    } else {
-        let left = if local.left + local.right >= dw {
-            (local.left - MIRROR_CLEAR_PX - w).max(0)
-        } else {
-            (local.right + MIRROR_CLEAR_PX).min((dw - w).max(0))
-        };
-        (RECT { left, top: local.top, right: left + w, bottom: local.top + h }, MirrorAxis::FlipX)
+// Only ever used on the single thread that owns it.
+unsafe impl Send for BackdropGrabber {}
+
+impl Drop for BackdropGrabber {
+    fn drop(&mut self) {
+        use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, SelectObject};
+        unsafe {
+            if !self.dc.0.is_null() {
+                if !self.old.0.is_null() {
+                    let _ = SelectObject(self.dc, self.old);
+                }
+                if !self.bmp.0.is_null() {
+                    let _ = DeleteObject(self.bmp.into());
+                }
+                let _ = DeleteDC(self.dc);
+            }
+        }
     }
+}
+
+impl BackdropGrabber {
+    fn new(w: u32, h: u32) -> Result<Self, String> {
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, GetDC, ReleaseDC, SelectObject,
+        };
+        unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            let _ = ReleaseDC(None, screen);
+            if dc.0.is_null() {
+                return Err("CreateCompatibleDC failed".into());
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(dc);
+                return Err("CreateDIBSection failed".into());
+            };
+            if bits.is_null() {
+                let _ = windows::Win32::Graphics::Gdi::DeleteObject(bmp.into());
+                let _ = DeleteDC(dc);
+                return Err("CreateDIBSection returned null bits".into());
+            }
+            let old = SelectObject(dc, bmp.into());
+            Ok(Self { dc, bmp, old, bits: bits as *const u8, w, h, wallpaper: None })
+        }
+    }
+
+    fn resolve_wallpaper(&mut self, cx: i32, cy: i32) -> Option<(HWND, RECT)> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow, IsWindowVisible};
+        if let Some((hwnd, at)) = self.wallpaper {
+            if at.elapsed() < Duration::from_secs(2) && unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() } {
+                let mut r = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() && contains_point(&r, cx, cy) {
+                    return Some((hwnd, r));
+                }
+            }
+        }
+        let found = find_wallpaper_hwnd(cx, cy);
+        self.wallpaper = found.map(|(h, _)| (h, Instant::now()));
+        found
+    }
+}
+
+/// Locate the desktop wallpaper host (`WorkerW` hosting Wallpaper Engine / Lively, else `Progman`) covering `(cx, cy)`.
+fn find_wallpaper_hwnd(cx: i32, cy: i32) -> Option<(HWND, RECT)> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, FindWindowExW, FindWindowW, GetWindowRect, IsWindowVisible};
+    use windows::core::{BOOL, w};
+
+    let valid = |h: HWND| -> Option<(HWND, RECT)> {
+        if h.0.is_null() || !unsafe { IsWindowVisible(h) }.as_bool() {
+            return None;
+        }
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(h, &mut r) }.ok()?;
+        (r.right - r.left >= 64 && r.bottom - r.top >= 64 && contains_point(&r, cx, cy)).then_some((h, r))
+    };
+
+    let progman = unsafe { FindWindowW(w!("Progman"), None) }.ok();
+    if let Some(pm) = progman {
+        // Windows 11 24H2+: Wallpaper Engine / native desktop hosts its WorkerW as a child of Progman.
+        let mut child = HWND::default();
+        while let Ok(w) = unsafe { FindWindowExW(Some(pm), Some(child), w!("WorkerW"), None) } {
+            if w.0.is_null() {
+                break;
+            }
+            if let Some(hit) = valid(w) {
+                return Some(hit);
+            }
+            child = w;
+        }
+    }
+
+    // Windows 10 / 11 23H2: top-level WorkerW immediately following the WorkerW that owns SHELLDLL_DefView.
+    struct Search {
+        cx: i32,
+        cy: i32,
+        hit: Option<(HWND, RECT)>,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let st = unsafe { &mut *(lp.0 as *mut Search) };
+        if unsafe { FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), None) }.is_ok_and(|h| !h.0.is_null()) {
+            if let Ok(worker) = unsafe { FindWindowExW(None, Some(hwnd), w!("WorkerW"), None) } {
+                if !worker.0.is_null() && unsafe { IsWindowVisible(worker) }.as_bool() {
+                    let mut r = RECT::default();
+                    if unsafe { GetWindowRect(worker, &mut r) }.is_ok()
+                        && r.right - r.left >= 64
+                        && r.bottom - r.top >= 64
+                        && contains_point(&r, st.cx, st.cy)
+                    {
+                        st.hit = Some((worker, r));
+                        return BOOL(0);
+                    }
+                }
+            }
+        }
+        BOOL(1)
+    }
+    let mut s = Search { cx, cy, hit: None };
+    let _ = unsafe { EnumWindows(Some(enum_cb), LPARAM(&mut s as *mut Search as isize)) };
+    if s.hit.is_some() {
+        return s.hit;
+    }
+    progman.and_then(valid)
+}
+
+/// Top-level app windows genuinely overlapping `core_band` (bottom-to-top paint order), excluding our own process,
+/// desktop wallpaper hosts, taskbar proxies, minimized/cloaked windows, and transparent tool overlays.
+fn collect_overlapping_windows(core_band: &RECT, own_pid: u32) -> Vec<(HWND, RECT)> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+    };
+    use windows::core::BOOL;
+
+    struct Ctx {
+        band: RECT,
+        own_pid: u32,
+        out: Vec<(HWND, RECT)>,
+    }
+
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lp.0 as *mut Ctx) };
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == ctx.own_pid || pid == 0 {
+            return BOOL(1);
+        }
+        let mut cls_buf = [0u16; 48];
+        let len = unsafe { GetClassNameW(hwnd, &mut cls_buf) } as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..len]);
+        if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            // Reached desktop level in Z-order: everything below is wallpaper (already painted first).
+            return if matches!(cls.as_str(), "Progman" | "WorkerW") { BOOL(0) } else { BOOL(1) };
+        }
+        let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        let mut cloaked = 0u32;
+        let _ = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, std::mem::size_of::<u32>() as u32) };
+        if cloaked != 0 {
+            return BOOL(1);
+        }
+        let mut vis = RECT::default();
+        if unsafe { DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut vis as *mut RECT as *mut _, std::mem::size_of::<RECT>() as u32) }.is_err() {
+            if unsafe { GetWindowRect(hwnd, &mut vis) }.is_err() {
+                return BOOL(1);
+            }
+        }
+        if !intersects(&vis, &ctx.band) {
+            return BOOL(1);
+        }
+        let mut wr = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok() {
+            ctx.out.push((hwnd, wr));
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx { band: *core_band, own_pid, out: Vec::new() };
+    let _ = unsafe { EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize)) };
+    ctx.out.reverse();
+    ctx.out
+}
+
+fn monitor_rect_for(rect: &RECT) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
+    let pt = POINT { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
+    let hm = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    if hm.0.is_null() {
+        return None;
+    }
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(hm, &mut info) }.as_bool().then_some(info.rcMonitor)
+}
+
+fn grab_backdrop_once(slot: &mut Option<BackdropGrabber>, pill: &RECT, target: &Mutex<FrameBuffer>, own_pid: u32) -> Result<Option<u64>, String> {
+    use windows::Win32::Graphics::Gdi::{GdiFlush, SetViewportOrgEx};
+    use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+    const PW_RENDERFULLCONTENT: u32 = 2;
+
+    let monitor = monitor_rect_for(pill).ok_or("no monitor for dock")?;
+    let wide = inflate(pill, BLUR_MARGIN);
+    let cap = RECT {
+        left: wide.left.max(monitor.left),
+        top: wide.top.max(monitor.top),
+        right: wide.right.min(monitor.right),
+        bottom: wide.bottom.min(monitor.bottom),
+    };
+    let (w, h) = ((cap.right - cap.left).max(0) as u32, (cap.bottom - cap.top).max(0) as u32);
+    if w < 4 || h < 4 {
+        return Ok(None);
+    }
+    if slot.as_ref().is_none_or(|g| g.w != w || g.h != h) {
+        *slot = Some(BackdropGrabber::new(w, h)?);
+    }
+    let grabber = slot.as_mut().expect("grabber");
+    let (cx, cy) = ((cap.left + cap.right) / 2, (cap.top + cap.bottom) / 2);
+    let mut drew = false;
+    if let Some((wp_hwnd, wr)) = grabber.resolve_wallpaper(cx, cy) {
+        unsafe {
+            let _ = SetViewportOrgEx(grabber.dc, wr.left - cap.left, wr.top - cap.top, None);
+            drew |= PrintWindow(wp_hwnd, grabber.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+        }
+    }
+    let core = dock_core_band(pill, &monitor);
+    for (hwnd, wr) in collect_overlapping_windows(&core, own_pid) {
+        unsafe {
+            let _ = SetViewportOrgEx(grabber.dc, wr.left - cap.left, wr.top - cap.top, None);
+            drew |= PrintWindow(hwnd, grabber.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+        }
+    }
+    if !drew {
+        return Ok(None);
+    }
+    unsafe {
+        let _ = GdiFlush();
+    }
+    let byte_len = w as usize * h as usize * 4;
+    let src = unsafe { std::slice::from_raw_parts(grabber.bits, byte_len) };
+    let inner = inner_rect(&cap, pill);
+    let origin = [cap.left, cap.top];
+    let mut frame = target.lock();
+    if frame.seq != 0 && frame.width == w && frame.height == h && frame.inner == inner && frame.origin == origin && frame.bgra.as_slice() == src {
+        return Ok(None);
+    }
+    frame.bgra.resize(byte_len, 0);
+    frame.bgra.copy_from_slice(src);
+    frame.width = w;
+    frame.height = h;
+    frame.inner = inner;
+    frame.origin = origin;
+    frame.seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    Ok(Some(frame.seq))
 }
 
 /// An extra dock's still in snapshot mode: its whole screen edge, whatever the dock's length.
@@ -1043,21 +1337,16 @@ impl Capture {
     /// DWM report the dock rect as dirty even though the dock is excluded from the captured image,
     /// so without it every published frame would trigger a repaint, which triggers a "changed"
     /// frame, and so on at `MAX_FPS` forever.
-    #[cfg(test)]
     fn read_region(&mut self, frame_tex: &ID3D11Texture2D, local: &RECT, inner: [u32; 4], slot: usize, target: &Mutex<FrameBuffer>) -> Result<Option<u64>, String> {
-        self.read_region_from(frame_tex, local, local, MirrorAxis::None, inner, slot, target)
-    }
-
-    fn read_region_from(&mut self, frame_tex: &ID3D11Texture2D, local: &RECT, sample: &RECT, axis: MirrorAxis, inner: [u32; 4], slot: usize, target: &Mutex<FrameBuffer>) -> Result<Option<u64>, String> {
-        let w = (sample.right - sample.left) as u32;
-        let h = (sample.bottom - sample.top) as u32;
+        let w = (local.right - local.left) as u32;
+        let h = (local.bottom - local.top) as u32;
         let staging = self.staging_for(slot, w, h)?;
         let region = D3D11_BOX {
-            left: sample.left as u32,
-            top: sample.top as u32,
+            left: local.left as u32,
+            top: local.top as u32,
             front: 0,
-            right: sample.right as u32,
-            bottom: sample.bottom as u32,
+            right: local.right as u32,
+            bottom: local.bottom as u32,
             back: 1,
         };
         unsafe {
@@ -1067,43 +1356,23 @@ impl Capture {
             let row_bytes = w as usize * 4;
             let mut frame = target.lock();
             let src = mapped.pData as *const u8;
-            let h_usize = h as usize;
-            let raw_row = |y: usize| std::slice::from_raw_parts(src.add(y * mapped.RowPitch as usize), row_bytes);
-            let src_y = |y: usize| if axis == MirrorAxis::FlipY { h_usize - 1 - y } else { y };
-            let write_row = |dst: &mut [u8], y: usize| {
-                let r = raw_row(src_y(y));
-                if axis == MirrorAxis::FlipX {
-                    for (out_px, in_px) in dst.chunks_exact_mut(4).zip(r.chunks_exact(4).rev()) {
-                        out_px.copy_from_slice(in_px);
-                    }
-                } else {
-                    dst.copy_from_slice(r);
-                }
-            };
-            let row_matches = |old: &[u8], y: usize| {
-                let r = raw_row(src_y(y));
-                if axis == MirrorAxis::FlipX {
-                    old.chunks_exact(4).eq(r.chunks_exact(4).rev())
-                } else {
-                    old == r
-                }
-            };
-            let same_size = frame.seq != 0 && frame.inner == inner && frame.width == w && frame.height == h && frame.bgra.len() == row_bytes * h_usize;
+            let row = |y: usize| std::slice::from_raw_parts(src.add(y * mapped.RowPitch as usize), row_bytes);
+            let same_size = frame.seq != 0 && frame.inner == inner && frame.width == w && frame.height == h && frame.bgra.len() == row_bytes * h as usize;
             if same_size {
                 // One read of the mapped texture: only the rows from the first different one down are copied.
-                let first_diff = frame.bgra.chunks_exact(row_bytes).enumerate().find_map(|(y, old)| (!row_matches(old, y)).then_some(y));
+                let first_diff = frame.bgra.chunks_exact(row_bytes).enumerate().find_map(|(y, old)| (old != row(y)).then_some(y));
                 let Some(y0) = first_diff else {
                     self.screen.context.Unmap(&staging, 0);
                     return Ok(None);
                 };
                 for (dy, out) in frame.bgra[y0 * row_bytes..].chunks_exact_mut(row_bytes).enumerate() {
-                    write_row(out, y0 + dy);
+                    out.copy_from_slice(row(y0 + dy));
                 }
             } else {
                 // No-op (no allocation) unless the dock rect changed size.
-                frame.bgra.resize(row_bytes * h_usize, 0);
+                frame.bgra.resize(row_bytes * h as usize, 0);
                 for (y, out) in frame.bgra.chunks_exact_mut(row_bytes).enumerate() {
-                    write_row(out, y);
+                    out.copy_from_slice(row(y));
                 }
             }
             self.screen.context.Unmap(&staging, 0);
@@ -1220,6 +1489,8 @@ pub fn start(sink: Sink) {
         .name("lucent-dxgi".into())
         .spawn(move || {
             let mut capture: Option<Capture> = None;
+            let mut backdrop: Option<BackdropGrabber> = None;
+            let own_pid = std::process::id();
             let mut last_panel = Instant::now() - PANEL_MIN_INTERVAL;
             let mut failures = 0u32;
             loop {
@@ -1227,6 +1498,7 @@ pub fn start(sink: Sink) {
                 let Some(anchor) = dock.or(panel) else {
                     // Fully paused: release the duplication + device and park until woken.
                     capture = None;
+                    backdrop = None;
                     set_status(if PAUSED.load(Ordering::SeqCst) && ENABLED.load(Ordering::SeqCst) { "paused (fullscreen)" } else { "idle" });
                     let mut guard = WAKE.0.lock();
                     if targets() == (None, None) {
@@ -1234,6 +1506,33 @@ pub fn start(sink: Sink) {
                     }
                     continue;
                 };
+
+                let snap = SNAPSHOT.load(Ordering::SeqCst);
+                if snap {
+                    // Capture-visible mode: grab the real live wallpaper (WorkerW / Wallpaper Engine / Progman)
+                    // and any overlapping non-reserved windows directly into `LATEST` while staying `WDA_NONE`.
+                    let started = Instant::now();
+                    if let Some(rect) = dock {
+                        if let Ok(seq) = grab_backdrop_once(&mut backdrop, &rect, &LATEST, own_pid) {
+                            FORCE_FULL.store(false, Ordering::SeqCst);
+                            set_status("running (capture-visible)");
+                            if let Some(seq) = seq {
+                                notify("dock", "glass:frame", seq);
+                            }
+                        }
+                    }
+                    if panel.is_none() {
+                        capture = None;
+                        let frame_budget = Duration::from_millis(1000 / if crate::win32::os::eco() { ECO_MAX_FPS } else { MAX_FPS });
+                        if let Some(rest) = frame_budget.checked_sub(started.elapsed()) {
+                            std::thread::sleep(rest);
+                        }
+                        continue;
+                    }
+                } else {
+                    backdrop = None;
+                }
+                let dock = if snap { None } else { dock };
 
                 // (Re)create when missing or when the dock (or, without it, Settings) moved to another
                 // output. A Settings window on another output than the dock gets no frames: its page
@@ -1346,11 +1645,10 @@ pub fn start(sink: Sink) {
                 };
 
                 if let (Some(texture), Some((local, pill))) = (frame.texture.as_ref(), dock_region) {
-                    let (sample, axis) = if snap { mirror_sample_rect(&local, &cap.desktop) } else { (local, MirrorAxis::None) };
                     // After a republish the frame still holds the older region: a change in either refreshes it.
-                    let watch = if snap { sample } else { cap.dock_read.map_or(local, |read| union(&read, &local)) };
+                    let watch = cap.dock_read.map_or(local, |read| union(&read, &local));
                     if dock_force || frame.changed(&watch) || (frame.presented() && cap.read_at.elapsed() >= STALE_READ) {
-                        match cap.read_region_from(texture, &local, &sample, axis, inner_rect(&local, &pill), 0, &LATEST) {
+                        match cap.read_region(texture, &local, inner_rect(&local, &pill), 0, &LATEST) {
                             Ok(seq) => {
                                 cap.dock_read = Some(local);
                                 cap.read_at = Instant::now();
@@ -1543,31 +1841,18 @@ mod tests {
     }
 
     #[test]
-    fn mirror_sample_rect_clears_dock_on_every_edge_and_stays_in_bounds() {
-        let desktop = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-        let bottom = RECT { left: 0, top: 900, right: 1920, bottom: 1080 };
-        let (sb, ab) = mirror_sample_rect(&bottom, &desktop);
-        assert_eq!(ab, MirrorAxis::FlipY);
-        assert_eq!((sb.right - sb.left, sb.bottom - sb.top), (1920, 180));
-        assert!(sb.top >= 0 && sb.bottom <= bottom.top - MIRROR_CLEAR_PX);
-
-        let top = RECT { left: 200, top: 0, right: 1720, bottom: 160 };
-        let (st, at) = mirror_sample_rect(&top, &desktop);
-        assert_eq!(at, MirrorAxis::FlipY);
-        assert_eq!((st.right - st.left, st.bottom - st.top), (1520, 160));
-        assert!(st.top >= top.bottom + MIRROR_CLEAR_PX && st.bottom <= 1080);
-
-        let right = RECT { left: 1760, top: 100, right: 1920, bottom: 980 };
-        let (sr, ar) = mirror_sample_rect(&right, &desktop);
-        assert_eq!(ar, MirrorAxis::FlipX);
-        assert_eq!((sr.right - sr.left, sr.bottom - sr.top), (160, 880));
-        assert!(sr.left >= 0 && sr.right <= right.left - MIRROR_CLEAR_PX);
-
-        let left = RECT { left: 0, top: 100, right: 160, bottom: 980 };
-        let (sl, al) = mirror_sample_rect(&left, &desktop);
-        assert_eq!(al, MirrorAxis::FlipX);
-        assert_eq!((sl.right - sl.left, sl.bottom - sl.top), (160, 880));
-        assert!(sl.left >= left.right + MIRROR_CLEAR_PX && sl.right <= 1920);
+    fn dock_core_band_stays_in_reserved_edge_strip_without_wave_headroom() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        // Bottom dock whose capture rect was inflated upward by WAVE_MAX (74 px): core band stays in the bottom 56 px.
+        let pill_with_wave = RECT { left: 0, top: 950, right: 1920, bottom: 1080 };
+        let core = dock_core_band(&pill_with_wave, &mon);
+        assert_eq!(core, RECT { left: 0, top: 1024, right: 1920, bottom: 1080 });
+        // Maximized app stopping at reserved work area (y = 1008) must NOT intersect the dock core band.
+        let maximized_app = RECT { left: 0, top: 0, right: 1920, bottom: 1008 };
+        assert!(!intersects(&maximized_app, &core));
+        // A window actually dragged behind the dock (y = 1060) DOES intersect.
+        let behind = RECT { left: 200, top: 400, right: 900, bottom: 1060 };
+        assert!(intersects(&behind, &core));
     }
 
     #[test]
