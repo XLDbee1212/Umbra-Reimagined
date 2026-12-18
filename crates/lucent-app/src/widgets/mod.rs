@@ -896,11 +896,20 @@ impl Widgets {
     }
 }
 
+/// One timed lyric line handed to the dock to render above/below the bar.
+#[derive(Clone, Debug)]
+pub struct DockLyric {
+    pub center: f32,
+    pub text: String,
+    pub progress: f32,
+    pub playing: bool,
+}
+
 /// What a frame of widgets writes into.
 pub struct Frame<'p> {
     pub painter: &'p mut crate::ui::paint::Painter,
     pub acts: Vec<Act>,
-    pub lyric: Option<(f32, String)>,
+    pub lyric: Option<DockLyric>,
     pub moving: bool,
     pub wake: Option<f32>,
 }

@@ -437,7 +437,12 @@ impl DockWidget for Media {
                     let sung_line = i.map(|i| lines[i].1.clone()).filter(|t| !t.is_empty());
                     if let Some(slot) = &mut ui.dock_lyric {
                         if let Some(l) = sung_line.filter(|s| !s.trim().is_empty()) {
-                            slot.get_or_insert((r[0] + r[2] / 2.0, l));
+                            slot.get_or_insert(super::DockLyric {
+                                center: r[0] + r[2] / 2.0,
+                                text: l,
+                                progress: p,
+                                playing: text(m, "status") == "Playing",
+                            });
                         }
                     } else {
                         if sung_line.is_some() && t < 1.0 && text(m, "status") == "Playing" {

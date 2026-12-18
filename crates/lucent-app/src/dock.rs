@@ -75,6 +75,13 @@ const VOL_SHOWN: f32 = 1.4;
 
 /// The app-name label's gap above the capsule (clears the magnified icon and the glass bulge).
 const LABEL_GAP: f32 = 12.0;
+/// Outside-the-dock lyric motion: pop-in / fade-out / width-morph rates (1/s), line crossfade duration (s), sizing.
+const LYRIC_SHOW_RATE: f32 = 13.0;
+const LYRIC_HIDE_RATE: f32 = 18.0;
+const LYRIC_MORPH_RATE: f32 = 15.0;
+const LYRIC_SWAP_S: f32 = 0.30;
+const LYRIC_MAX_W: f32 = 540.0;
+const LYRIC_PAD_X: f32 = 16.0;
 const ATTENTION_HALF_PERIOD: Duration = Duration::from_millis(500);
 /// « Bounce »: a jump, a small hop and a pause (s), this many times, then the icon rests until the app asks again.
 const BOUNCE_JUMP: f32 = 0.42;
@@ -526,6 +533,26 @@ pub struct Dock {
     pending_acts: Vec<Act>,
     /// Eased adaptive foreground ink over bright live glass (0 = white, 1 = dark `#111113`).
     pub glass_ink: f32,
+    /// Animated outside-the-dock lyric caption state.
+    lyric: LyricAnim,
+}
+
+struct LyricAnim {
+    text: String,
+    prev: String,
+    swap: f32,
+    alpha: f32,
+    w: f32,
+    center: f32,
+    lift: f32,
+    progress: f32,
+    playing: bool,
+}
+
+impl Default for LyricAnim {
+    fn default() -> Self {
+        Self { text: String::new(), prev: String::new(), swap: 1.0, alpha: 0.0, w: 0.0, center: 0.0, lift: 0.0, progress: 0.0, playing: false }
+    }
 }
 
 fn approach(v: &mut f32, target: f32, k: f32, eps: f32) -> bool {
@@ -590,6 +617,11 @@ pub fn music_edge(p: &[[f32; 3]; 3]) -> f32 {
 fn smoothstep01(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+fn lyric_ease(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
 }
 pub const MUSIC_VIBRANCY: f32 = 1.7;
 
@@ -700,6 +732,7 @@ impl Dock {
             sbar: None,
             screen: (1.0, 1.0),
             glass_ink: 0.0,
+            lyric: LyricAnim::default(),
         };
         dock.widgets.side = side;
         dock
@@ -2168,11 +2201,12 @@ impl Dock {
         // Tooltips, previews and context menus sit on `menu` cards: `base_theme`, without the bar's own ink.
         let (mut quads, mut texts) = (std::mem::take(&mut p.quads), std::mem::take(&mut p.texts));
         let bar_theme = std::mem::replace(&mut self.theme, base_theme.clone());
-        if let Some((center, line)) = lyric
-            && calm && !self.tray_dragging() && self.menu.is_none() && self.preview.is_none()
-            && self.widgets.flyout.is_none() && self.label < 0.003
-        {
-            self.paint_lyric(&mut p, m, center, &line);
+        let lyric_allowed = calm && !self.tray_dragging() && self.menu.is_none() && self.preview.is_none()
+            && self.widgets.flyout.is_none() && self.label < 0.003;
+        let (lyric_moving, lyric_wake) = self.step_and_paint_lyric(&mut p, m, dt, lyric.filter(|_| lyric_allowed));
+        moving |= lyric_moving;
+        if let Some(w) = lyric_wake {
+            wake = Some(wake.map_or(w, |o: f32| o.min(w)));
         }
         if !self.tray_dragging() { self.paint_label(&mut p, m, &slots); }
         self.paint_preview(&mut p, m);
@@ -2413,21 +2447,194 @@ impl Dock {
         p.text(m, &label, size, 700, false, cx - tw / 2.0, cy, false, [1.0, 1.0, 1.0, a]);
     }
 
-    // A non-interactive caption in the existing tooltip space. No extra window or hit area.
-    fn paint_lyric(&self, p: &mut Painter, m: &mut dyn Measure, center: f32, line: &str) {
+    // A smooth floating lyric capsule in the tooltip band above/below the bar. No extra window or hit area.
+    fn step_and_paint_lyric(&mut self, p: &mut Painter, m: &mut dyn Measure, dt: f32, incoming: Option<widgets::DockLyric>) -> (bool, Option<f32>) {
         let font = self.size.font.clamp(12.0, 18.0);
         let style = TextStyle { size: font * p.s, weight: 600, icons: false };
-        let [tw, th] = m.measure(line, style);
-        let w = (tw / p.s + 24.0).min(540.0).min(self.window.0 - 8.0);
-        let h = th / p.s + 10.0;
-        if w <= 24.0 { return; }
-        let x = (center - w / 2.0).clamp(4.0, (self.window.0 - w - 4.0).max(4.0));
+        let max_w = LYRIC_MAX_W.min((self.window.0 - 16.0).max(0.0));
+        let dt = dt.clamp(0.0, 1.0);
+        let mut moving = false;
+        let mut wake: Option<f32> = None;
+
+        if let Some(inc) = incoming {
+            let was_hidden = self.lyric.alpha < 0.003 || self.lyric.text.is_empty();
+            if inc.text != self.lyric.text {
+                if !was_hidden {
+                    self.lyric.prev = std::mem::replace(&mut self.lyric.text, inc.text);
+                    self.lyric.swap = 0.0;
+                } else {
+                    self.lyric.prev.clear();
+                    self.lyric.text = inc.text;
+                    self.lyric.swap = 1.0;
+                }
+            }
+            let target_w = (m.measure(&self.lyric.text, style)[0] / p.s + 2.0 * LYRIC_PAD_X).min(max_w);
+            if was_hidden {
+                self.lyric.w = target_w;
+                self.lyric.center = inc.center;
+            } else {
+                let mk = 1.0 - (-dt * LYRIC_MORPH_RATE).exp();
+                moving |= approach(&mut self.lyric.w, target_w, mk, 0.25);
+                moving |= approach(&mut self.lyric.center, inc.center, mk, 0.25);
+            }
+            self.lyric.progress = inc.progress.clamp(0.0, 1.0);
+            self.lyric.playing = inc.playing;
+            moving |= approach(&mut self.lyric.alpha, 1.0, 1.0 - (-dt * LYRIC_SHOW_RATE).exp(), 0.003);
+        } else {
+            self.lyric.playing = false;
+            if self.lyric.alpha > 0.0 {
+                moving |= approach(&mut self.lyric.alpha, 0.0, 1.0 - (-dt * LYRIC_HIDE_RATE).exp(), 0.003);
+            }
+        }
+
+        if self.lyric.alpha < 0.003 || self.lyric.text.is_empty() {
+            self.lyric.alpha = 0.0;
+            self.lyric.text.clear();
+            self.lyric.prev.clear();
+            self.lyric.swap = 1.0;
+            self.lyric.lift = 0.0;
+            return (moving, wake);
+        }
+
+        if self.lyric.swap < 1.0 {
+            self.lyric.swap = (self.lyric.swap + dt / LYRIC_SWAP_S).min(1.0);
+            if self.lyric.swap < 1.0 {
+                moving = true;
+            } else {
+                self.lyric.prev.clear();
+            }
+        }
+
+        let wave_h = if self.settings.sound_wave && self.beat > 0.0 {
+            wave_height(self.beat, self.settings.music_bulge as f32)
+        } else {
+            0.0
+        };
+        let target_lift = ((wave_h - 10.0).max(0.0) * 0.42).min(18.0);
+        moving |= approach(&mut self.lyric.lift, target_lift, 1.0 - (-dt * 7.0).exp(), 0.15);
+
+        let [tw_px, th_px] = m.measure(&self.lyric.text, style);
+        let tw = tw_px / p.s;
+        let full_h = th_px / p.s + 12.0;
+        let pop = smoothstep01(self.lyric.alpha);
+        let w = (self.lyric.w.max(2.0 * LYRIC_PAD_X) * (0.90 + 0.10 * pop)).min(max_w);
+        let h = full_h * (0.86 + 0.14 * pop);
+        if w <= 2.0 * LYRIC_PAD_X || h <= 4.0 {
+            return (moving, wake);
+        }
+        let x = (self.lyric.center - w / 2.0).clamp(4.0, (self.window.0 - w - 4.0).max(4.0));
         let pill = self.pill();
-        let y = if self.top() { pill[1] + pill[3] + LABEL_GAP } else { pill[1] - LABEL_GAP - h };
-        if y < 0.0 || y + h > self.window.1 { return; }
+        let pop_shift = (1.0 - pop) * 10.0;
+        let gap = LABEL_GAP + self.lyric.lift - pop_shift;
+        let raw_y = if self.top() { pill[1] + pill[3] + gap } else { pill[1] - gap - h };
+        let y = raw_y.clamp(4.0, (self.window.1 - h - 4.0).max(4.0));
+        if y + h > self.window.1 {
+            return (moving, wake);
+        }
+
+        let r = h / 2.0;
+        let a = self.lyric.alpha;
         let t = &self.theme;
-        p.quad(Quad::new(x, y, w, h, t.menu).radius(h / 2.0).border(1.0, t.border));
-        p.label(m, line, font, 600, x + 12.0, w - 24.0, y + h / 2.0, crate::ui::paint::Align::Center, t.text);
+        let amb = self.ambient.filter(|_| self.settings.music_ambiance);
+        let amb_w = amb.as_ref().map_or(0.0, music_weight);
+        let amb_col = amb.as_ref().map(music_colour);
+
+        // Soft album-tinted halo and elevation shadow underneath the floating capsule.
+        if let Some(c) = amb_col.filter(|_| amb_w > 0.05) {
+            p.quad(Quad::new(x + 6.0, y + 3.0, (w - 12.0).max(4.0), h, [c[0], c[1], c[2], 0.34 * amb_w]).radius(r).soft(14.0).opacity(a));
+        }
+        p.quad(Quad::new(x, y + 5.0, w, h, [0.0, 0.0, 0.0, 0.36]).radius(r).soft(11.0).opacity(a));
+
+        // Smoked glass body, subtle album-color wash, curved top sheen, and luminous rim.
+        p.quad(Quad::new(x, y, w, h, t.menu).radius(r).opacity(a));
+        if let Some(pal) = amb.filter(|_| amb_w > 0.05) {
+            let mix_a = 0.16 * amb_w;
+            let stop = |c: [f32; 3]| [c[0], c[1], c[2], mix_a];
+            p.quad(Quad::new(x, y, w, h, [0.0; 4]).radius(r).ramp(1.0, [0.0, 0.5, 1.0], [stop(pal[0]), stop(pal[1]), stop(pal[2])]).opacity(a));
+        }
+        let top_rim = match amb_col.filter(|_| amb_w > 0.05) {
+            Some(c) => [0.65 + 0.35 * c[0], 0.65 + 0.35 * c[1], 0.65 + 0.35 * c[2], 0.32],
+            None => [1.0, 1.0, 1.0, 0.24],
+        };
+        let bot_rim = [t.border[0], t.border[1], t.border[2], t.border[3] * 0.55];
+        p.quad(
+            Quad::new(x, y, w, h, [0.0; 4])
+                .radius(r)
+                .ramp(0.0, [0.0, 0.45, 1.0], [[1.0, 1.0, 1.0, 0.13], [1.0, 1.0, 1.0, 0.02], [1.0, 1.0, 1.0, 0.0]])
+                .border_ramp(1.0, [top_rim, t.border, bot_rim])
+                .opacity(a),
+        );
+
+        // Subtle luminous line-progress hairline tucked along the bottom curve.
+        let rtl = self.rtl();
+        if self.lyric.progress > 0.01 {
+            let inset = r.min(18.0);
+            let track_w = (w - 2.0 * inset).max(0.0);
+            if track_w > 8.0 {
+                let fill_w = (track_w * self.lyric.progress).max(2.0);
+                let prog_x = if rtl { x + w - inset - fill_w } else { x + inset };
+                let prog_col = match amb_col.filter(|_| amb_w > 0.05) {
+                    Some(c) => [0.35 + 0.65 * c[0], 0.35 + 0.65 * c[1], 0.35 + 0.65 * c[2], 0.55],
+                    None => with_alpha(t.accent, 0.55),
+                };
+                p.quad(Quad::new(prog_x, y + h - 2.5, fill_w, 1.5, prog_col).radius(0.75).opacity(a));
+            }
+        }
+
+        let inner_x = x + LYRIC_PAD_X;
+        let inner_w = (w - 2.0 * LYRIC_PAD_X).max(0.0);
+        let clip_rect = [inner_x, y + 1.0, inner_w, (h - 2.0).max(0.0)];
+        let cy = y + h / 2.0;
+        let swap_e = lyric_ease(self.lyric.swap);
+        let travel = h * 0.55;
+        let from = (p.quads.len(), p.texts.len());
+        let mut need_fade = [0.0f32; 2];
+
+        p.clipped(clip_rect, |p| {
+            if self.lyric.swap < 1.0 && !self.lyric.prev.is_empty() {
+                let pw = m.measure(&self.lyric.prev, style)[0] / p.s;
+                let px = if pw <= inner_w {
+                    inner_x + (inner_w - pw) / 2.0
+                } else if rtl {
+                    inner_x + inner_w - pw
+                } else {
+                    inner_x
+                };
+                let prev_a = (1.0 - swap_e).powf(1.35) * a;
+                if prev_a > 0.005 {
+                    p.text(m, &self.lyric.prev, font, 600, false, px, cy - swap_e * travel, false, with_alpha(t.text, prev_a));
+                }
+            }
+            let lx = if tw <= inner_w + 0.5 {
+                inner_x + (inner_w - tw) / 2.0
+            } else {
+                let overflow = tw - inner_w;
+                let scroll_t = ((self.lyric.progress - 0.14) / 0.72).clamp(0.0, 1.0);
+                let off = overflow * smoothstep01(scroll_t);
+                need_fade = [
+                    if off > 1.0 { 18.0 } else { 0.0 },
+                    if overflow - off > 1.0 { 18.0 } else { 0.0 },
+                ];
+                if rtl {
+                    need_fade.swap(0, 1);
+                    inner_x + inner_w - tw + off
+                } else {
+                    inner_x - off
+                }
+            };
+            let cur_a = swap_e * a;
+            if cur_a > 0.005 {
+                p.text(m, &self.lyric.text, font, 600, false, lx, cy + (1.0 - swap_e) * travel, false, with_alpha(t.text, cur_a));
+            }
+        });
+        if need_fade[0] > 0.0 || need_fade[1] > 0.0 {
+            p.fade_ends(m, from, clip_rect, need_fade);
+        }
+        if self.lyric.playing {
+            let hz = if tw > inner_w + 0.5 { 60.0 } else { 30.0 };
+            wake = Some(1.0 / hz);
+        }
+        (moving, wake)
     }
 
     fn paint_label(&self, p: &mut Painter, m: &mut dyn Measure, slots: &[(usize, f32, f32)]) {
@@ -3901,6 +4108,45 @@ mod tests {
             d.widgets.data.apply("lyrics", serde_json::json!({"key":"old", "lines":[[0,"Old"]]}));
             assert!(!d.frame(1.0, &mut Fixed, 1.0).texts.iter().any(|t| t.text == "Old"));
         }
+    }
+
+    #[test]
+    fn outside_lyrics_pop_up_smoothly_and_crossfade_between_lines() {
+        let mut d = dock(Lang::En);
+        d.apply_settings(Settings { position: "bottom".into(), show_lyrics: true, lyrics_placement: "outside".into(), ..d.settings.clone() }, Lang::En);
+        d.set_layout(vec![Item { instance: "song".into(), widget: "media".into(), span: Span::Two }]);
+        d.frame(1.0, &mut Fixed, 1.0);
+        let key = widgets::act::lyrics_key("Artist", "Title");
+        d.widgets.data.apply("lyrics", serde_json::json!({"key":key, "lines":[[1000,"Short"],[3000,"A much longer lyric line here"]]}));
+        d.widgets.data.apply("media:state", serde_json::json!({
+            "available":true, "artist":"Artist", "title":"Title", "status":"Playing",
+            "durationMs":10000, "positionMs":1500
+        }));
+        // First 16 ms frame pops in smoothly (partial alpha and still animating), not instant full opacity.
+        let pop1 = d.frame(0.016, &mut Fixed, 1.0);
+        let t1 = pop1.texts.iter().find(|t| t.text == "Short").expect("lyric visible on pop-in");
+        assert!(pop1.moving && t1.color[3] > 0.0 && t1.color[3] < 0.9, "alpha={}", t1.color[3]);
+        // Settle completely.
+        for _ in 0..3 { d.frame(1.0, &mut Fixed, 1.0); }
+        let settled_w = d.lyric.w;
+        // Advance to a much longer line: outgoing and incoming crossfade vertically and width morphs progressively.
+        d.widgets.data.apply("media:state", serde_json::json!({
+            "available":true, "artist":"Artist", "title":"Title", "status":"Playing",
+            "durationMs":10000, "positionMs":3200
+        }));
+        let mid = d.frame(0.05, &mut Fixed, 1.0);
+        let old_t = mid.texts.iter().find(|t| t.text == "Short").expect("outgoing line still fading");
+        let new_t = mid.texts.iter().find(|t| t.text == "A much longer lyric line here").expect("incoming line rising");
+        assert!(mid.moving && old_t.y < new_t.y, "outgoing should glide above incoming");
+        assert!(d.lyric.w > settled_w, "pill width should begin morphing wider");
+        // Settle the swap, then hide and confirm smooth fade-out.
+        let done = d.frame(1.0, &mut Fixed, 1.0);
+        assert!(done.texts.iter().any(|t| t.text == "A much longer lyric line here"));
+        assert!(!done.texts.iter().any(|t| t.text == "Short"));
+        d.settings.show_lyrics = false;
+        let out = d.frame(0.016, &mut Fixed, 1.0);
+        let fading = out.texts.iter().find(|t| t.text == "A much longer lyric line here").expect("lyric fades out smoothly");
+        assert!(out.moving && fading.color[3] < 0.9);
     }
 
     #[test]

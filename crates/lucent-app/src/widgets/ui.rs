@@ -319,7 +319,7 @@ pub struct Ui<'a> {
     pub input: &'a mut Input,
     pub acts: &'a mut Vec<Act>,
     /// Only dock tiles can place one line outside the bar.
-    pub dock_lyric: Option<&'a mut Option<(f32, String)>>,
+    pub dock_lyric: Option<&'a mut Option<super::DockLyric>>,
     pub cx: &'a Cx<'a>,
     /// Fade of everything drawn (flyout in / out).
     pub alpha: f32,
