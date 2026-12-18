@@ -437,10 +437,18 @@ impl DockWidget for Media {
                     let sung_line = i.map(|i| lines[i].1.clone()).filter(|t| !t.is_empty());
                     if let Some(slot) = &mut ui.dock_lyric {
                         if let Some(l) = sung_line.filter(|s| !s.trim().is_empty()) {
+                            let dock_p = i.map_or(p, |idx| {
+                                let start = lines[idx].0;
+                                let raw_dur = lines.get(idx + 1).map_or(4000, |n| (n.0 - start).max(1));
+                                // Cap long post-line instrumental pauses so slow songs still sweep at a natural singing pace.
+                                let cap_ms = (3200 + (l.chars().count() as i64) * 130).clamp(3200, 7500);
+                                let eff_dur = raw_dur.min(cap_ms).max(1);
+                                ((pos - start) as f32 / eff_dur as f32).clamp(0.0, 1.0)
+                            });
                             slot.get_or_insert(super::DockLyric {
                                 center: r[0] + r[2] / 2.0,
                                 text: l,
-                                progress: p,
+                                progress: dock_p,
                                 playing: text(m, "status") == "Playing",
                             });
                         }

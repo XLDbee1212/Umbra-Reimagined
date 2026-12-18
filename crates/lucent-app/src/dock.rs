@@ -2481,10 +2481,12 @@ impl Dock {
             }
             let target_prog = inc.progress.clamp(0.0, 1.0);
             self.lyric.progress = target_prog;
-            if was_hidden || line_changed || target_prog + 0.08 < self.lyric.fill {
+            // Keep sweep strictly monotonic forward within a line so tiny SMTC clock re-syncs never walk backward;
+            // only jump back on a genuine scrub (> 15%) or a new line.
+            if was_hidden || line_changed || target_prog + 0.15 < self.lyric.fill {
                 self.lyric.fill = target_prog;
-            } else {
-                moving |= approach(&mut self.lyric.fill, target_prog, 1.0 - (-dt * 18.0).exp(), 0.002);
+            } else if target_prog > self.lyric.fill {
+                moving |= approach(&mut self.lyric.fill, target_prog, 1.0 - (-dt * 12.0).exp(), 0.001);
             }
             self.lyric.playing = inc.playing;
             moving |= approach(&mut self.lyric.alpha, 1.0, 1.0 - (-dt * LYRIC_SHOW_RATE).exp(), 0.003);
@@ -2623,12 +2625,20 @@ impl Dock {
             let cur_a = swap_e * a;
             let ty = cy + (1.0 - swap_e) * travel;
             if cur_a > 0.005 {
-                let draw_band = |p: &mut Painter, m: &mut dyn Measure, b0: f32, b1: f32, alpha: f32| {
-                    if b1 - b0 <= 0.25 || alpha <= 0.005 {
+                let s = p.s;
+                let text_l_px = (lx * s).round();
+                let text_r_px = ((lx + tw) * s).ceil();
+                // Snap band cuts to exact integer physical pixels (+0.01/-0.01 inset defeats text.rs floor/ceil
+                // 1-px overlap seams across fractional DPI scales).
+                let draw_px_band = |p: &mut Painter, m: &mut dyn Measure, px0: f32, px1: f32, alpha: f32| {
+                    let i0 = px0.round();
+                    let i1 = px1.round();
+                    if i1 - i0 < 1.0 || alpha <= 0.005 {
                         return;
                     }
-                    let bx = if rtl { lx + tw - b1 } else { lx + b0 };
-                    p.clipped([bx, ty - h, b1 - b0, 2.0 * h], |p| {
+                    let x0 = (i0 + 0.01) / s;
+                    let x1 = (i1 - 0.01) / s;
+                    p.clipped([x0, ty - h, (x1 - x0).max(0.0), 2.0 * h], |p| {
                         p.text(m, &self.lyric.text, font, 600, false, lx, ty, false, with_alpha(t.text, alpha));
                     });
                 };
@@ -2637,28 +2647,43 @@ impl Dock {
                 } else if lit <= 0.001 {
                     p.text(m, &self.lyric.text, font, 600, false, lx, ty, false, with_alpha(t.text, cur_a * DIM_ALPHA));
                 } else {
-                    let edge = tw * lit;
-                    let solid_end = (edge - FEATHER * 0.5).clamp(0.0, tw);
-                    let dim_start = (edge + FEATHER * 0.5).clamp(0.0, tw);
-                    draw_band(p, m, 0.0, solid_end, cur_a);
-                    let span = dim_start - solid_end;
-                    if span > 0.25 {
+                    let span_px = (text_r_px - text_l_px).max(1.0);
+                    let feather_px = (FEATHER * s).round().max(FEATHER_STEPS as f32);
+                    let edge_px = text_l_px + span_px * lit;
+                    let solid_end = (edge_px - feather_px * 0.5).clamp(text_l_px, text_r_px).round();
+                    let dim_start = (edge_px + feather_px * 0.5).clamp(text_l_px, text_r_px).round();
+                    let map_band = |p0: f32, p1: f32| {
+                        if rtl { (text_l_px + (text_r_px - p1), text_l_px + (text_r_px - p0)) } else { (p0, p1) }
+                    };
+                    let (a0, a1) = map_band(text_l_px, solid_end);
+                    draw_px_band(p, m, a0, a1, cur_a);
+                    let fspan = dim_start - solid_end;
+                    if fspan >= 1.0 {
+                        let mut prev_cut = solid_end;
                         for i in 0..FEATHER_STEPS {
-                            let f0 = i as f32 / FEATHER_STEPS as f32;
-                            let f1 = (i + 1) as f32 / FEATHER_STEPS as f32;
-                            let mid = (f0 + f1) * 0.5;
-                            let k = DIM_ALPHA + (1.0 - DIM_ALPHA) * (1.0 - smoothstep01(mid));
-                            draw_band(p, m, solid_end + span * f0, solid_end + span * f1, cur_a * k);
+                            let next_cut = if i + 1 == FEATHER_STEPS {
+                                dim_start
+                            } else {
+                                (solid_end + fspan * ((i + 1) as f32 / FEATHER_STEPS as f32)).round()
+                            };
+                            if next_cut > prev_cut {
+                                let mid = ((prev_cut + next_cut) * 0.5 - solid_end) / fspan;
+                                let k = DIM_ALPHA + (1.0 - DIM_ALPHA) * (1.0 - smoothstep01(mid));
+                                let (b0, b1) = map_band(prev_cut, next_cut);
+                                draw_px_band(p, m, b0, b1, cur_a * k);
+                                prev_cut = next_cut;
+                            }
                         }
                     }
-                    draw_band(p, m, dim_start, tw, cur_a * DIM_ALPHA);
+                    let (c0, c1) = map_band(dim_start, text_r_px);
+                    draw_px_band(p, m, c0, c1, cur_a * DIM_ALPHA);
                 }
             }
         });
         if need_fade[0] > 0.0 || need_fade[1] > 0.0 {
             p.fade_ends(m, from, clip_rect, need_fade);
         }
-        if self.lyric.playing {
+        if self.lyric.playing && (lit < 0.999 || tw > inner_w + 0.5) {
             wake = Some(1.0 / 60.0);
         }
         (moving, wake)
@@ -4154,13 +4179,25 @@ mod tests {
         let pop1 = d.frame(0.016, &mut Fixed, 1.0);
         let t1 = pop1.texts.iter().find(|t| t.text == "Short").expect("lyric visible on pop-in");
         assert!(pop1.moving && t1.color[3] > 0.0 && t1.color[3] < 0.9, "alpha={}", t1.color[3]);
-        // Settle completely and verify karaoke highlight (bright sung portion + dimmed upcoming portion).
-        for _ in 0..3 { d.frame(1.0, &mut Fixed, 1.0); }
-        let settled = d.frame(1.0, &mut Fixed, 1.0);
+        // Settle completely and verify karaoke highlight (bright sung portion + dimmed upcoming portion)
+        // with strictly disjoint pixel bounds after text.rs floor/ceil conversion (even at 1.25x DPI).
+        for _ in 0..3 { d.frame(1.0, &mut Fixed, 1.25); }
+        let settled = d.frame(1.0, &mut Fixed, 1.25);
         let settled_w = d.lyric.w;
         let short_passes: Vec<_> = settled.texts.iter().filter(|t| t.text == "Short").collect();
         assert!(short_passes.iter().any(|t| t.color[3] > 0.85), "sung part should be bright");
         assert!(short_passes.iter().any(|t| t.color[3] < 0.5), "upcoming part should be dimmed");
+        let mut px_bands: Vec<(i32, i32)> = short_passes.iter().map(|t| (t.clip[0].floor() as i32, t.clip[2].ceil() as i32)).collect();
+        px_bands.sort_by_key(|b| b.0);
+        assert!(px_bands.windows(2).all(|w| w[0].1 <= w[1].0), "karaoke bands must not overlap by 1px: {px_bands:?}");
+        // Minor SMTC backward clock jitter must never walk the highlight backward.
+        let fill_before = d.lyric.fill;
+        d.widgets.data.apply("media:state", serde_json::json!({
+            "available":true, "artist":"Artist", "title":"Title", "status":"Playing",
+            "durationMs":10000, "positionMs":1400
+        }));
+        d.frame(0.016, &mut Fixed, 1.25);
+        assert!(d.lyric.fill >= fill_before, "minor SMTC dip should hold sweep steady");
         // Advance to a much longer line: outgoing and incoming crossfade vertically and width morphs progressively.
         d.widgets.data.apply("media:state", serde_json::json!({
             "available":true, "artist":"Artist", "title":"Title", "status":"Playing",
