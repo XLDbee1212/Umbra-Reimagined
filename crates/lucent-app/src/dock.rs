@@ -546,12 +546,13 @@ struct LyricAnim {
     center: f32,
     lift: f32,
     progress: f32,
+    fill: f32,
     playing: bool,
 }
 
 impl Default for LyricAnim {
     fn default() -> Self {
-        Self { text: String::new(), prev: String::new(), swap: 1.0, alpha: 0.0, w: 0.0, center: 0.0, lift: 0.0, progress: 0.0, playing: false }
+        Self { text: String::new(), prev: String::new(), swap: 1.0, alpha: 0.0, w: 0.0, center: 0.0, lift: 0.0, progress: 0.0, fill: 0.0, playing: false }
     }
 }
 
@@ -2458,7 +2459,8 @@ impl Dock {
 
         if let Some(inc) = incoming {
             let was_hidden = self.lyric.alpha < 0.003 || self.lyric.text.is_empty();
-            if inc.text != self.lyric.text {
+            let line_changed = inc.text != self.lyric.text;
+            if line_changed {
                 if !was_hidden {
                     self.lyric.prev = std::mem::replace(&mut self.lyric.text, inc.text);
                     self.lyric.swap = 0.0;
@@ -2477,7 +2479,13 @@ impl Dock {
                 moving |= approach(&mut self.lyric.w, target_w, mk, 0.25);
                 moving |= approach(&mut self.lyric.center, inc.center, mk, 0.25);
             }
-            self.lyric.progress = inc.progress.clamp(0.0, 1.0);
+            let target_prog = inc.progress.clamp(0.0, 1.0);
+            self.lyric.progress = target_prog;
+            if was_hidden || line_changed || target_prog + 0.08 < self.lyric.fill {
+                self.lyric.fill = target_prog;
+            } else {
+                moving |= approach(&mut self.lyric.fill, target_prog, 1.0 - (-dt * 18.0).exp(), 0.002);
+            }
             self.lyric.playing = inc.playing;
             moving |= approach(&mut self.lyric.alpha, 1.0, 1.0 - (-dt * LYRIC_SHOW_RATE).exp(), 0.003);
         } else {
@@ -2565,22 +2573,7 @@ impl Dock {
                 .opacity(a),
         );
 
-        // Subtle luminous line-progress hairline tucked along the bottom curve.
         let rtl = self.rtl();
-        if self.lyric.progress > 0.01 {
-            let inset = r.min(18.0);
-            let track_w = (w - 2.0 * inset).max(0.0);
-            if track_w > 8.0 {
-                let fill_w = (track_w * self.lyric.progress).max(2.0);
-                let prog_x = if rtl { x + w - inset - fill_w } else { x + inset };
-                let prog_col = match amb_col.filter(|_| amb_w > 0.05) {
-                    Some(c) => [0.35 + 0.65 * c[0], 0.35 + 0.65 * c[1], 0.35 + 0.65 * c[2], 0.55],
-                    None => with_alpha(t.accent, 0.55),
-                };
-                p.quad(Quad::new(prog_x, y + h - 2.5, fill_w, 1.5, prog_col).radius(0.75).opacity(a));
-            }
-        }
-
         let inner_x = x + LYRIC_PAD_X;
         let inner_w = (w - 2.0 * LYRIC_PAD_X).max(0.0);
         let clip_rect = [inner_x, y + 1.0, inner_w, (h - 2.0).max(0.0)];
@@ -2589,6 +2582,11 @@ impl Dock {
         let travel = h * 0.55;
         let from = (p.quads.len(), p.texts.len());
         let mut need_fade = [0.0f32; 2];
+        // Sung text lights up full bright while upcoming words stay at lower opacity, with a soft feathered edge.
+        const DIM_ALPHA: f32 = 0.36;
+        const FEATHER: f32 = 22.0;
+        const FEATHER_STEPS: usize = 6;
+        let lit = (self.lyric.fill / 0.92).clamp(0.0, 1.0);
 
         p.clipped(clip_rect, |p| {
             if self.lyric.swap < 1.0 && !self.lyric.prev.is_empty() {
@@ -2609,7 +2607,7 @@ impl Dock {
                 inner_x + (inner_w - tw) / 2.0
             } else {
                 let overflow = tw - inner_w;
-                let scroll_t = ((self.lyric.progress - 0.14) / 0.72).clamp(0.0, 1.0);
+                let scroll_t = ((self.lyric.fill - 0.14) / 0.72).clamp(0.0, 1.0);
                 let off = overflow * smoothstep01(scroll_t);
                 need_fade = [
                     if off > 1.0 { 18.0 } else { 0.0 },
@@ -2623,16 +2621,45 @@ impl Dock {
                 }
             };
             let cur_a = swap_e * a;
+            let ty = cy + (1.0 - swap_e) * travel;
             if cur_a > 0.005 {
-                p.text(m, &self.lyric.text, font, 600, false, lx, cy + (1.0 - swap_e) * travel, false, with_alpha(t.text, cur_a));
+                let draw_band = |p: &mut Painter, m: &mut dyn Measure, b0: f32, b1: f32, alpha: f32| {
+                    if b1 - b0 <= 0.25 || alpha <= 0.005 {
+                        return;
+                    }
+                    let bx = if rtl { lx + tw - b1 } else { lx + b0 };
+                    p.clipped([bx, ty - h, b1 - b0, 2.0 * h], |p| {
+                        p.text(m, &self.lyric.text, font, 600, false, lx, ty, false, with_alpha(t.text, alpha));
+                    });
+                };
+                if lit >= 0.999 {
+                    p.text(m, &self.lyric.text, font, 600, false, lx, ty, false, with_alpha(t.text, cur_a));
+                } else if lit <= 0.001 {
+                    p.text(m, &self.lyric.text, font, 600, false, lx, ty, false, with_alpha(t.text, cur_a * DIM_ALPHA));
+                } else {
+                    let edge = tw * lit;
+                    let solid_end = (edge - FEATHER * 0.5).clamp(0.0, tw);
+                    let dim_start = (edge + FEATHER * 0.5).clamp(0.0, tw);
+                    draw_band(p, m, 0.0, solid_end, cur_a);
+                    let span = dim_start - solid_end;
+                    if span > 0.25 {
+                        for i in 0..FEATHER_STEPS {
+                            let f0 = i as f32 / FEATHER_STEPS as f32;
+                            let f1 = (i + 1) as f32 / FEATHER_STEPS as f32;
+                            let mid = (f0 + f1) * 0.5;
+                            let k = DIM_ALPHA + (1.0 - DIM_ALPHA) * (1.0 - smoothstep01(mid));
+                            draw_band(p, m, solid_end + span * f0, solid_end + span * f1, cur_a * k);
+                        }
+                    }
+                    draw_band(p, m, dim_start, tw, cur_a * DIM_ALPHA);
+                }
             }
         });
         if need_fade[0] > 0.0 || need_fade[1] > 0.0 {
             p.fade_ends(m, from, clip_rect, need_fade);
         }
         if self.lyric.playing {
-            let hz = if tw > inner_w + 0.5 { 60.0 } else { 30.0 };
-            wake = Some(1.0 / hz);
+            wake = Some(1.0 / 60.0);
         }
         (moving, wake)
     }
@@ -4085,8 +4112,9 @@ mod tests {
             for _ in 0..5 { d.frame(1.0, &mut Fixed, 1.0); }
             let frame = d.frame(1.0, &mut Fixed, 1.0);
             let lines: Vec<_> = frame.texts.iter().filter(|t| t.text == "Current").collect();
-            assert_eq!(lines.len(), 1);
+            assert!(!lines.is_empty());
             let y = lines[0].y;
+            assert!(lines.iter().all(|l| (l.y - y).abs() < 1e-3));
             assert!(y > 0.0 && y < d.window.1);
             assert!(if edge == "top" { y > frame.pill[1] + frame.pill[3] } else { y < frame.pill[1] });
             assert!(frame.texts.iter().any(|t| t.text == "Artist"));
@@ -4126,9 +4154,13 @@ mod tests {
         let pop1 = d.frame(0.016, &mut Fixed, 1.0);
         let t1 = pop1.texts.iter().find(|t| t.text == "Short").expect("lyric visible on pop-in");
         assert!(pop1.moving && t1.color[3] > 0.0 && t1.color[3] < 0.9, "alpha={}", t1.color[3]);
-        // Settle completely.
+        // Settle completely and verify karaoke highlight (bright sung portion + dimmed upcoming portion).
         for _ in 0..3 { d.frame(1.0, &mut Fixed, 1.0); }
+        let settled = d.frame(1.0, &mut Fixed, 1.0);
         let settled_w = d.lyric.w;
+        let short_passes: Vec<_> = settled.texts.iter().filter(|t| t.text == "Short").collect();
+        assert!(short_passes.iter().any(|t| t.color[3] > 0.85), "sung part should be bright");
+        assert!(short_passes.iter().any(|t| t.color[3] < 0.5), "upcoming part should be dimmed");
         // Advance to a much longer line: outgoing and incoming crossfade vertically and width morphs progressively.
         d.widgets.data.apply("media:state", serde_json::json!({
             "available":true, "artist":"Artist", "title":"Title", "status":"Playing",
