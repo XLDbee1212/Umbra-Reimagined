@@ -600,24 +600,23 @@ fn dock_core_band(pill: &RECT, monitor: &RECT, work: &RECT) -> RECT {
     }
 }
 
-/// Reusable offscreen 32-bit BGRA DIB used in `Visible in captures` (`WDA_NONE`) mode to grab the real live
-/// desktop wallpaper (`WorkerW` / `Progman`, including animated Wallpaper Engine) and any window behind the dock
-/// via `PrintWindow(PW_RENDERFULLCONTENT)` without excluding the dock from OBS/Discord or capturing the dock itself.
-struct BackdropGrabber {
+/// Reusable offscreen 32-bit BGRA DIB used as the `PrintWindow(PW_RENDERFULLCONTENT)` scratch surface.
+/// DWM's `PW_RENDERFULLCONTENT` ignores `SetViewportOrgEx` / `SetWindowOrgEx` and always blits starting
+/// from `(0, 0)` of the target window's rect (`GetWindowRect`), so we print into a window-sized DIB and
+/// copy only the exact visible intersection (`cap ∩ vis ∩ wr`) into the dock's capture buffer.
+struct ScratchDib {
     dc: windows::Win32::Graphics::Gdi::HDC,
     bmp: windows::Win32::Graphics::Gdi::HBITMAP,
     old: windows::Win32::Graphics::Gdi::HGDIOBJ,
     bits: *const u8,
     w: u32,
     h: u32,
-    /// Cached wallpaper host (`WorkerW` or `Progman`) and when we last verified it.
-    wallpaper: Option<(HWND, Instant)>,
 }
 
 // Only ever used on the single thread that owns it.
-unsafe impl Send for BackdropGrabber {}
+unsafe impl Send for ScratchDib {}
 
-impl Drop for BackdropGrabber {
+impl Drop for ScratchDib {
     fn drop(&mut self) {
         use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, SelectObject};
         unsafe {
@@ -634,7 +633,7 @@ impl Drop for BackdropGrabber {
     }
 }
 
-impl BackdropGrabber {
+impl ScratchDib {
     fn new(w: u32, h: u32) -> Result<Self, String> {
         use windows::Win32::Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, GetDC, ReleaseDC, SelectObject,
@@ -669,8 +668,68 @@ impl BackdropGrabber {
                 return Err("CreateDIBSection returned null bits".into());
             }
             let old = SelectObject(dc, bmp.into());
-            Ok(Self { dc, bmp, old, bits: bits as *const u8, w, h, wallpaper: None })
+            Ok(Self { dc, bmp, old, bits: bits as *const u8, w, h })
         }
+    }
+}
+
+/// Captures the real live desktop wallpaper (`WorkerW` / `Progman`, including animated Wallpaper Engine)
+/// and any window behind the dock via `PrintWindow(PW_RENDERFULLCONTENT)` in `Visible in captures`
+/// (`WDA_NONE`) mode without excluding the dock from OBS/Discord or capturing the dock itself.
+struct BackdropGrabber {
+    /// Grows lazily to the largest window captured so normal frames do zero GDI bitmap allocations.
+    scratch: Option<ScratchDib>,
+    /// Reused BGRA output buffer for the dock's `cap` rect (`cap_w * cap_h * 4`).
+    out: Vec<u8>,
+    /// Cached wallpaper host (`WorkerW` or `Progman`) and when we last verified it.
+    wallpaper: Option<(HWND, Instant)>,
+}
+
+const MAX_BACKDROP_WINDOW_DIM: i32 = 16_384;
+const MAX_OVERLAPPING_WINDOWS: usize = 8;
+
+impl BackdropGrabber {
+    fn new() -> Self {
+        Self { scratch: None, out: Vec::new(), wallpaper: None }
+    }
+
+    fn ensure_scratch(&mut self, need_w: u32, need_h: u32) -> Result<&ScratchDib, String> {
+        let cur = self.scratch.as_ref().map(|s| (s.w, s.h)).unwrap_or((0, 0));
+        if cur.0 < need_w || cur.1 < need_h {
+            self.scratch = Some(ScratchDib::new(cur.0.max(need_w), cur.1.max(need_h))?);
+        }
+        Ok(self.scratch.as_ref().expect("scratch dib"))
+    }
+
+    fn capture_into_out(&mut self, hwnd: HWND, wr: &RECT, vis: &RECT, cap: &RECT, cap_w: u32, cap_h: u32) -> bool {
+        use windows::Win32::Graphics::Gdi::GdiFlush;
+        use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+        const PW_RENDERFULLCONTENT: u32 = 2;
+
+        let (win_w, win_h) = (wr.right - wr.left, wr.bottom - wr.top);
+        if win_w <= 0 || win_h <= 0 || win_w > MAX_BACKDROP_WINDOW_DIM || win_h > MAX_BACKDROP_WINDOW_DIM {
+            return false;
+        }
+        let Some(vis_in_wr) = intersect_rect(vis, wr) else {
+            return false;
+        };
+        if intersect_rect(cap, &vis_in_wr).is_none() {
+            return false;
+        }
+        let Ok(scratch) = self.ensure_scratch(win_w as u32, win_h as u32) else {
+            return false;
+        };
+        let ok = unsafe { PrintWindow(hwnd, scratch.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() };
+        if !ok {
+            return false;
+        }
+        unsafe {
+            let _ = GdiFlush();
+        }
+        let (sw, sh, bits) = (scratch.w, scratch.h, scratch.bits);
+        let src_len = (sw as usize).saturating_mul(sh as usize).saturating_mul(4);
+        let src = unsafe { std::slice::from_raw_parts(bits, src_len) };
+        blit_window_crop(src, sw, sh, wr, vis, &mut self.out, cap, cap_w, cap_h)
     }
 
     fn resolve_wallpaper(&mut self, cx: i32, cy: i32) -> Option<(HWND, RECT)> {
@@ -687,6 +746,53 @@ impl BackdropGrabber {
         self.wallpaper = found.map(|(h, _)| (h, Instant::now()));
         found
     }
+}
+
+fn intersect_rect(a: &RECT, b: &RECT) -> Option<RECT> {
+    let r = RECT {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    };
+    (r.right > r.left && r.bottom > r.top).then_some(r)
+}
+
+fn covers_rect(outer: &RECT, inner: &RECT) -> bool {
+    outer.left <= inner.left && outer.top <= inner.top && outer.right >= inner.right && outer.bottom >= inner.bottom
+}
+
+/// Copy the visible overlap (`cap ∩ vis ∩ wr`) from a full-window BGRA `PrintWindow` buffer (`src`, stride `src_w * 4`,
+/// top-left anchored at `(wr.left, wr.top)`) into `dst` (covering `cap`, stride `dst_w * 4`).
+#[allow(clippy::too_many_arguments)]
+fn blit_window_crop(src: &[u8], src_w: u32, src_h: u32, wr: &RECT, vis: &RECT, dst: &mut [u8], cap: &RECT, dst_w: u32, dst_h: u32) -> bool {
+    let Some(vis_in_wr) = intersect_rect(vis, wr) else {
+        return false;
+    };
+    let Some(inter) = intersect_rect(cap, &vis_in_wr) else {
+        return false;
+    };
+    let src_x = (inter.left - wr.left) as usize;
+    let src_y = (inter.top - wr.top) as usize;
+    let dst_x = (inter.left - cap.left) as usize;
+    let dst_y = (inter.top - cap.top) as usize;
+    let copy_w = (inter.right - inter.left) as usize;
+    let copy_h = (inter.bottom - inter.top) as usize;
+    if src_x + copy_w > src_w as usize || src_y + copy_h > src_h as usize || dst_x + copy_w > dst_w as usize || dst_y + copy_h > dst_h as usize {
+        return false;
+    }
+    let src_stride = src_w as usize * 4;
+    let dst_stride = dst_w as usize * 4;
+    let row_bytes = copy_w * 4;
+    if src.len() < (src_y + copy_h) * src_stride || dst.len() < (dst_y + copy_h) * dst_stride {
+        return false;
+    }
+    for row in 0..copy_h {
+        let s0 = (src_y + row) * src_stride + src_x * 4;
+        let d0 = (dst_y + row) * dst_stride + dst_x * 4;
+        dst[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
+    }
+    true
 }
 
 /// Locate the desktop wallpaper host (`WorkerW` hosting Wallpaper Engine / Lively, else `Progman`) covering `(cx, cy)`.
@@ -752,20 +858,24 @@ fn find_wallpaper_hwnd(cx: i32, cy: i32) -> Option<(HWND, RECT)> {
     progman.and_then(valid)
 }
 
-/// Top-level app windows genuinely overlapping `core_band` (bottom-to-top paint order), excluding our own process,
-/// desktop wallpaper hosts, taskbar proxies, minimized/cloaked windows, and transparent tool overlays.
-fn collect_overlapping_windows(core_band: &RECT, own_pid: u32) -> Vec<(HWND, RECT)> {
+/// Top-level app windows genuinely overlapping `core_band` (bottom-to-top paint order), returning
+/// `(hwnd, window_rect, visible_bounds)` plus whether an opaque window completely covers `cap`.
+/// Excludes our own process, desktop wallpaper hosts, taskbar proxies, minimized/cloaked windows,
+/// tool windows, and click-through transparent overlays.
+fn collect_overlapping_windows(core_band: &RECT, cap: &RECT, own_pid: u32) -> (Vec<(HWND, RECT, RECT)>, bool) {
     use windows::Win32::Foundation::LPARAM;
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+        EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
     use windows::core::BOOL;
 
     struct Ctx {
         band: RECT,
+        cap: RECT,
         own_pid: u32,
-        out: Vec<(HWND, RECT)>,
+        out: Vec<(HWND, RECT, RECT)>,
+        fully_covered: bool,
     }
 
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
@@ -786,7 +896,7 @@ fn collect_overlapping_windows(core_band: &RECT, own_pid: u32) -> Vec<(HWND, REC
             return if matches!(cls.as_str(), "Progman" | "WorkerW") { BOOL(0) } else { BOOL(1) };
         }
         let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+        if (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0 {
             return BOOL(1);
         }
         let mut cloaked = 0u32;
@@ -805,15 +915,22 @@ fn collect_overlapping_windows(core_band: &RECT, own_pid: u32) -> Vec<(HWND, REC
         }
         let mut wr = RECT::default();
         if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok() {
-            ctx.out.push((hwnd, wr));
+            ctx.out.push((hwnd, wr, vis));
+            if (ex & WS_EX_LAYERED.0) == 0 && covers_rect(&vis, &ctx.cap) {
+                ctx.fully_covered = true;
+                return BOOL(0);
+            }
+            if ctx.out.len() >= MAX_OVERLAPPING_WINDOWS {
+                return BOOL(0);
+            }
         }
         BOOL(1)
     }
 
-    let mut ctx = Ctx { band: *core_band, own_pid, out: Vec::new() };
+    let mut ctx = Ctx { band: *core_band, cap: *cap, own_pid, out: Vec::new(), fully_covered: false };
     let _ = unsafe { EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize)) };
     ctx.out.reverse();
-    ctx.out
+    (ctx.out, ctx.fully_covered)
 }
 
 fn monitor_info_for(rect: &RECT) -> Option<(RECT, RECT)> {
@@ -828,10 +945,6 @@ fn monitor_info_for(rect: &RECT) -> Option<(RECT, RECT)> {
 }
 
 fn grab_backdrop_once(slot: &mut Option<BackdropGrabber>, pill: &RECT, target: &Mutex<FrameBuffer>, own_pid: u32) -> Result<Option<u64>, String> {
-    use windows::Win32::Graphics::Gdi::{GdiFlush, SetViewportOrgEx};
-    use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
-    const PW_RENDERFULLCONTENT: u32 = 2;
-
     let (monitor, work) = monitor_info_for(pill).ok_or("no monitor for dock")?;
     let wide = inflate(pill, BLUR_MARGIN);
     let cap = RECT {
@@ -844,41 +957,40 @@ fn grab_backdrop_once(slot: &mut Option<BackdropGrabber>, pill: &RECT, target: &
     if w < 4 || h < 4 {
         return Ok(None);
     }
-    if slot.as_ref().is_none_or(|g| g.w != w || g.h != h) {
-        *slot = Some(BackdropGrabber::new(w, h)?);
-    }
-    let grabber = slot.as_mut().expect("grabber");
+    let grabber = slot.get_or_insert_with(BackdropGrabber::new);
+    let byte_len = w as usize * h as usize * 4;
+    grabber.out.resize(byte_len, 0);
+    grabber.out.fill(0);
+
+    let core = dock_core_band(pill, &monitor, &work);
+    let (overlapping, fully_covered) = collect_overlapping_windows(&core, &cap, own_pid);
     let (cx, cy) = ((cap.left + cap.right) / 2, (cap.top + cap.bottom) / 2);
     let mut drew = false;
-    if let Some((wp_hwnd, wr)) = grabber.resolve_wallpaper(cx, cy) {
-        unsafe {
-            let _ = SetViewportOrgEx(grabber.dc, wr.left - cap.left, wr.top - cap.top, None);
-            drew |= PrintWindow(wp_hwnd, grabber.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+    if !fully_covered {
+        if let Some((wp_hwnd, wr)) = grabber.resolve_wallpaper(cx, cy) {
+            drew |= grabber.capture_into_out(wp_hwnd, &wr, &wr, &cap, w, h);
         }
     }
-    let core = dock_core_band(pill, &monitor, &work);
-    for (hwnd, wr) in collect_overlapping_windows(&core, own_pid) {
-        unsafe {
-            let _ = SetViewportOrgEx(grabber.dc, wr.left - cap.left, wr.top - cap.top, None);
-            drew |= PrintWindow(hwnd, grabber.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+    for (hwnd, wr, vis) in overlapping {
+        drew |= grabber.capture_into_out(hwnd, &wr, &vis, &cap, w, h);
+    }
+    // If an opaque overlapping window failed PrintWindow, fall back to the live wallpaper so glass never goes blank.
+    if !drew && fully_covered {
+        if let Some((wp_hwnd, wr)) = grabber.resolve_wallpaper(cx, cy) {
+            drew |= grabber.capture_into_out(wp_hwnd, &wr, &wr, &cap, w, h);
         }
     }
     if !drew {
         return Ok(None);
     }
-    unsafe {
-        let _ = GdiFlush();
-    }
-    let byte_len = w as usize * h as usize * 4;
-    let src = unsafe { std::slice::from_raw_parts(grabber.bits, byte_len) };
     let inner = inner_rect(&cap, pill);
     let origin = [cap.left, cap.top];
     let mut frame = target.lock();
-    if frame.seq != 0 && frame.width == w && frame.height == h && frame.inner == inner && frame.origin == origin && frame.bgra.as_slice() == src {
+    if frame.seq != 0 && frame.width == w && frame.height == h && frame.inner == inner && frame.origin == origin && frame.bgra.as_slice() == grabber.out.as_slice() {
         return Ok(None);
     }
     frame.bgra.resize(byte_len, 0);
-    frame.bgra.copy_from_slice(src);
+    frame.bgra.copy_from_slice(&grabber.out);
     frame.width = w;
     frame.height = h;
     frame.inner = inner;
@@ -1531,12 +1643,15 @@ pub fn start(sink: Sink) {
                     // and any overlapping non-reserved windows directly into `LATEST` while staying `WDA_NONE`.
                     let started = Instant::now();
                     if let Some(rect) = dock {
-                        if let Ok(seq) = grab_backdrop_once(&mut backdrop, &rect, &LATEST, own_pid) {
-                            FORCE_FULL.store(false, Ordering::SeqCst);
-                            set_status("running (capture-visible)");
-                            if let Some(seq) = seq {
-                                notify("dock", "glass:frame", seq);
+                        match grab_backdrop_once(&mut backdrop, &rect, &LATEST, own_pid) {
+                            Ok(seq) => {
+                                FORCE_FULL.store(false, Ordering::SeqCst);
+                                set_status("running (capture-visible)");
+                                if let Some(seq) = seq {
+                                    notify("dock", "glass:frame", seq);
+                                }
                             }
+                            Err(err) => set_status(&format!("error: {err}")),
                         }
                     }
                     if panel.is_none() {
@@ -1872,6 +1987,63 @@ mod tests {
         // A window actually dragged behind the dock (y = 1060) DOES intersect.
         let behind = RECT { left: 200, top: 400, right: 900, bottom: 1060 };
         assert!(intersects(&behind, &core));
+    }
+
+    #[test]
+    fn blit_window_crop_copies_exact_bottom_slice_and_clips_invisible_shadow() {
+        // 10×10 window at screen (93, 57..103, 67) inside a 16×16 reusable scratch DIB;
+        // visible frame excludes 2-px shadow on left/right/bottom -> vis = (95, 57..101, 65).
+        let wr = RECT { left: 93, top: 57, right: 103, bottom: 67 };
+        let vis = RECT { left: 95, top: 57, right: 101, bottom: 65 };
+        let (sw, sh) = (16u32, 16u32);
+        let mut src = vec![0u8; (sw * sh * 4) as usize];
+        for y in 0..10usize {
+            for x in 0..10usize {
+                let idx = (y * sw as usize + x) * 4;
+                src[idx..idx + 4].copy_from_slice(&[x as u8, y as u8, 0xAB, 0xFF]);
+            }
+        }
+        // Dock capture covers bottom strip (90, 62..106, 68) -> 16×6.
+        let cap = RECT { left: 90, top: 62, right: 106, bottom: 68 };
+        let mut dst = vec![0xEEu8; 16 * 6 * 4];
+        assert!(blit_window_crop(&src, sw, sh, &wr, &vis, &mut dst, &cap, 16, 6));
+        // Inside overlap: screen (95, 62) -> dst (5, 0) must equal src (95-93=2, 62-57=5).
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 16 + x) * 4;
+            [dst[i], dst[i + 1], dst[i + 2], dst[i + 3]]
+        };
+        assert_eq!(px(5, 0), [2, 5, 0xAB, 0xFF]);
+        assert_eq!(px(10, 2), [7, 7, 0xAB, 0xFF]); // screen (100, 64) -> src (7, 7)
+        // Shadow pixels outside vis (screen x=94 -> dst x=4; screen y=65 -> dst y=3) stay untouched.
+        assert_eq!(px(4, 0), [0xEE; 4]);
+        assert_eq!(px(5, 3), [0xEE; 4]);
+        assert!(covers_rect(&RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, &cap));
+        assert!(!covers_rect(&vis, &cap));
+    }
+
+    /// Live desktop verification: confirms `grab_backdrop_once` captures the real bottom strip of the
+    /// wallpaper and produces distinct frames over time when Wallpaper Engine is animating.
+    #[test]
+    #[ignore]
+    fn live_capture_visible_backdrop_updates() {
+        let pill = RECT { left: 130, top: 1035, right: 1790, bottom: 1076 };
+        let target = Mutex::new(FrameBuffer::empty());
+        let mut slot: Option<BackdropGrabber> = None;
+        let own_pid = std::process::id();
+        let s1 = grab_backdrop_once(&mut slot, &pill, &target, own_pid).expect("first grab").expect("first seq");
+        let f1 = target.lock().bgra.clone();
+        let (w, h, origin) = {
+            let f = target.lock();
+            (f.width, f.height, f.origin)
+        };
+        std::thread::sleep(Duration::from_millis(350));
+        let s2 = grab_backdrop_once(&mut slot, &pill, &target, own_pid).expect("second grab");
+        let f2 = target.lock().bgra.clone();
+        let diff = f1.chunks_exact(4).zip(f2.chunks_exact(4)).filter(|(a, b)| a != b).count();
+        eprintln!("live_capture_visible_backdrop_updates: {w}x{h} origin={origin:?} s1={s1} s2={s2:?} diff_px={diff}");
+        assert!(w > 100 && h > 40);
+        assert!(origin[1] > 800, "expected bottom strip origin, got {origin:?}");
+        assert!(s2.is_some() && diff > 0, "expected live frame change on animated desktop, got s2={s2:?} diff={diff}");
     }
 
     #[test]
