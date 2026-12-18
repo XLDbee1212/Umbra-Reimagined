@@ -2202,9 +2202,8 @@ impl Dock {
         // Tooltips, previews and context menus sit on `menu` cards: `base_theme`, without the bar's own ink.
         let (mut quads, mut texts) = (std::mem::take(&mut p.quads), std::mem::take(&mut p.texts));
         let bar_theme = std::mem::replace(&mut self.theme, base_theme.clone());
-        let lyric_allowed = calm && !self.tray_dragging() && self.menu.is_none() && self.preview.is_none()
-            && self.widgets.flyout.is_none() && self.label < 0.003;
-        let (lyric_moving, lyric_wake) = self.step_and_paint_lyric(&mut p, m, dt, lyric.filter(|_| lyric_allowed));
+        let lyric_in = lyric.filter(|l| calm && !self.tray_dragging() && self.menu.is_none() && !self.lyric_overlaps_popup(m, s, &slots, l));
+        let (lyric_moving, lyric_wake) = self.step_and_paint_lyric(&mut p, m, dt, lyric_in);
         moving |= lyric_moving;
         if let Some(w) = lyric_wake {
             wake = Some(wake.map_or(w, |o: f32| o.min(w)));
@@ -2446,6 +2445,45 @@ impl Dock {
         let size = (side * 0.42).max(10.0);
         let tw = m.measure(&label, TextStyle { size: size * p.s, weight: 700, icons: false })[0] / p.s;
         p.text(m, &label, size, 700, false, cx - tw / 2.0, cy, false, [1.0, 1.0, 1.0, a]);
+    }
+
+    /// True when a hover label, window preview, or widget flyout overlaps the outside-the-dock lyric pill horizontally.
+    /// Non-overlapping hovers elsewhere on the taskbar leave the lyric pill visible.
+    fn lyric_overlaps_popup(&self, m: &mut dyn Measure, s: f32, slots: &[(usize, f32, f32)], lyric: &widgets::DockLyric) -> bool {
+        let font = self.size.font.clamp(12.0, 18.0);
+        let style = TextStyle { size: font * s, weight: 600, icons: false };
+        let max_w = LYRIC_MAX_W.min((self.window.0 - 16.0).max(0.0));
+        let target_w = (m.measure(&lyric.text, style)[0] / s + 2.0 * LYRIC_PAD_X).min(max_w);
+        let w = if self.lyric.alpha >= 0.003 { self.lyric.w.max(target_w) } else { target_w };
+        let x = (lyric.center - w / 2.0).clamp(4.0, (self.window.0 - w - 4.0).max(4.0));
+        let (l0, l1) = (x - 10.0, x + w + 10.0);
+        let overlaps = |x0: f32, x1: f32| l0 < x1 && x0 < l1;
+
+        if let Some(pv) = &self.preview {
+            if overlaps(pv.rect[0], pv.rect[0] + pv.rect[2]) {
+                return true;
+            }
+        }
+        if let Some(fl) = &self.widgets.flyout {
+            if overlaps(fl.rect[0], fl.rect[0] + fl.rect[2]) {
+                return true;
+            }
+        }
+        if self.label >= 0.003 {
+            if let Some(id) = &self.label_app {
+                if let Some(&(i, _, aw)) = slots.iter().find(|&&(i, _, _)| self.apps.get(i).is_some_and(|a| &a.id == id)) {
+                    let app = &self.apps[i];
+                    let lstyle = TextStyle { size: self.size.small * s, weight: 600, icons: false };
+                    let lw = m.measure(&app.name, lstyle)[0] / s + 18.0;
+                    let r = self.rect_of(&Key::App(app.id.clone()), aw);
+                    let lx = (r[0] + aw / 2.0 - lw / 2.0).clamp(4.0, (self.window.0 - lw - 4.0).max(4.0));
+                    if overlaps(lx, lx + lw) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     // A smooth floating lyric capsule in the tooltip band above/below the bar. No extra window or hit area.

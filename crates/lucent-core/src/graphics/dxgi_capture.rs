@@ -159,10 +159,10 @@ fn wake() {
 }
 
 /// What to capture: the dock region (liquid-glass theme, known rect, visible dock) and the
-/// Settings window region (while it is open).
+/// Settings window region (while it is open). In `Visible in captures` (`SNAPSHOT`) mode the dock
+/// keeps running live by sampling a mirrored strip outside the dock with `WDA_NONE`.
 fn targets() -> (Option<RECT>, Option<RECT>) {
-    let frozen = SNAPSHOT.load(Ordering::SeqCst) && SNAP_DONE.load(Ordering::SeqCst);
-    let dock = if !ENABLED.load(Ordering::SeqCst) || PAUSED.load(Ordering::SeqCst) || frozen { None } else { *CAPTURE_RECT.lock() };
+    let dock = if !ENABLED.load(Ordering::SeqCst) || PAUSED.load(Ordering::SeqCst) { None } else { *CAPTURE_RECT.lock() };
     let panel = if PANEL_DONE.load(Ordering::SeqCst) { None } else { *PANEL_RECT.lock() };
     (dock, panel)
 }
@@ -247,7 +247,8 @@ fn apply_affinity() {
     if raw == 0 {
         return;
     }
-    let frozen = SNAPSHOT.load(Ordering::SeqCst) && SNAP_DONE.load(Ordering::SeqCst);
+    // In capture-visible mode (`SNAPSHOT`), keep the dock `WDA_NONE` immediately and sample an adjacent live strip.
+    let frozen = SNAPSHOT.load(Ordering::SeqCst);
     // The Start menu's still is being taken behind the dock: it stays excluded until then.
     let menu_still = raw == PANEL_HWND.load(Ordering::SeqCst) && !PANEL_DONE.load(Ordering::SeqCst) && PANEL_RECT.lock().is_some();
     let wanted = if menu_still { WDA_EXCLUDEFROMCAPTURE } else { wanted_affinity(ENABLED.load(Ordering::SeqCst), PAUSED.load(Ordering::SeqCst), frozen) };
@@ -401,7 +402,10 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
             }
         }
         // Excluded only while its live glass is on screen (see the module notes on NVIDIA capture).
-        if set_affinity(slot.hwnd, if active { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }) && active {
+        // Extra docks in capture-visible mode stay `WDA_NONE` and mirror an adjacent live strip instead of freezing.
+        let mirror = snap && !overlay;
+        let want_exclude = active && !mirror;
+        if set_affinity(slot.hwnd, if want_exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }) && want_exclude {
             // DWM applies the exclusion on a later composition: a capture now would still contain the dock.
             capture = None;
             std::thread::sleep(EXCLUDE_SETTLE);
@@ -428,11 +432,12 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
             }
         }
         let Some(cap) = capture.as_mut() else { continue };
-        let region = if snap && !overlay { still_band(&rect, &cap.desktop) } else { inflate(&rect, BLUR_MARGIN) };
+        let region = inflate(&rect, BLUR_MARGIN);
         let Some((local, pill)) = cap.local_rect(&region).zip(cap.local_rect(&rect)) else {
             std::thread::sleep(Duration::from_millis(200));
             continue;
         };
+        let (sample, axis) = if mirror { mirror_sample_rect(&local, &cap.desktop) } else { (local, MirrorAxis::None) };
         let started = Instant::now();
         let force = slot.force.load(Ordering::SeqCst);
         let screen = cap.screen.clone();
@@ -463,9 +468,9 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
             }
         };
         if let Some(texture) = &frame.texture {
-            let watch = cap.dock_read.map_or(local, |read| union(&read, &local));
+            let watch = if mirror { sample } else { cap.dock_read.map_or(local, |read| union(&read, &local)) };
             if force || frame.changed(&watch) || (frame.presented() && cap.read_at.elapsed() >= STALE_READ) {
-                if let Ok(seq) = cap.read_region(texture, &local, inner_rect(&local, &pill), 0, &slot.frame) {
+                if let Ok(seq) = cap.read_region_from(texture, &local, &sample, axis, inner_rect(&local, &pill), 0, &slot.frame) {
                     cap.dock_read = Some(local);
                     cap.read_at = Instant::now();
                     if force {
@@ -474,7 +479,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
                         slot.force.store(*placed != rect, Ordering::SeqCst);
                         drop(placed);
                         let d = cap.desktop;
-                        snapped = snap.then(|| RECT { left: local.left + d.left, top: local.top + d.top, right: local.right + d.left, bottom: local.bottom + d.top });
+                        snapped = (snap && overlay).then(|| RECT { left: local.left + d.left, top: local.top + d.top, right: local.right + d.left, bottom: local.bottom + d.top });
                     }
                     if let Some(seq) = seq {
                         notify(&label, "glass:frame", seq);
@@ -535,7 +540,43 @@ fn inflate(rect: &RECT, by: i32) -> RECT {
     RECT { left: rect.left - by, top: rect.top - by, right: rect.right + by, bottom: rect.bottom + by }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MirrorAxis {
+    None,
+    FlipY,
+    FlipX,
+}
+
+/// Clearance beyond the padded dock region when sampling the live desktop under `WDA_NONE`, keeping outside-the-dock
+/// lyrics and wave crests out of the reflected glass backdrop.
+const MIRROR_CLEAR_PX: i32 = 56;
+
+/// Choose an equal-sized output-local strip strictly outside `local` and mirror across the touching edge so
+/// `Visible in captures` updates live over animated wallpapers and windows without self-capture feedback.
+fn mirror_sample_rect(local: &RECT, desktop: &RECT) -> (RECT, MirrorAxis) {
+    let dw = (desktop.right - desktop.left).max(1);
+    let dh = (desktop.bottom - desktop.top).max(1);
+    let w = (local.right - local.left).clamp(1, dw);
+    let h = (local.bottom - local.top).clamp(1, dh);
+    if w >= h {
+        let top = if local.top + local.bottom >= dh {
+            (local.top - MIRROR_CLEAR_PX - h).max(0)
+        } else {
+            (local.bottom + MIRROR_CLEAR_PX).min((dh - h).max(0))
+        };
+        (RECT { left: local.left, top, right: local.left + w, bottom: top + h }, MirrorAxis::FlipY)
+    } else {
+        let left = if local.left + local.right >= dw {
+            (local.left - MIRROR_CLEAR_PX - w).max(0)
+        } else {
+            (local.right + MIRROR_CLEAR_PX).min((dw - w).max(0))
+        };
+        (RECT { left, top: local.top, right: left + w, bottom: local.top + h }, MirrorAxis::FlipX)
+    }
+}
+
 /// An extra dock's still in snapshot mode: its whole screen edge, whatever the dock's length.
+#[allow(dead_code)]
 fn still_band(rect: &RECT, desktop: &RECT) -> RECT {
     let r = inflate(rect, BLUR_MARGIN);
     if rect.right - rect.left >= rect.bottom - rect.top {
@@ -1002,16 +1043,21 @@ impl Capture {
     /// DWM report the dock rect as dirty even though the dock is excluded from the captured image,
     /// so without it every published frame would trigger a repaint, which triggers a "changed"
     /// frame, and so on at `MAX_FPS` forever.
+    #[cfg(test)]
     fn read_region(&mut self, frame_tex: &ID3D11Texture2D, local: &RECT, inner: [u32; 4], slot: usize, target: &Mutex<FrameBuffer>) -> Result<Option<u64>, String> {
-        let w = (local.right - local.left) as u32;
-        let h = (local.bottom - local.top) as u32;
+        self.read_region_from(frame_tex, local, local, MirrorAxis::None, inner, slot, target)
+    }
+
+    fn read_region_from(&mut self, frame_tex: &ID3D11Texture2D, local: &RECT, sample: &RECT, axis: MirrorAxis, inner: [u32; 4], slot: usize, target: &Mutex<FrameBuffer>) -> Result<Option<u64>, String> {
+        let w = (sample.right - sample.left) as u32;
+        let h = (sample.bottom - sample.top) as u32;
         let staging = self.staging_for(slot, w, h)?;
         let region = D3D11_BOX {
-            left: local.left as u32,
-            top: local.top as u32,
+            left: sample.left as u32,
+            top: sample.top as u32,
             front: 0,
-            right: local.right as u32,
-            bottom: local.bottom as u32,
+            right: sample.right as u32,
+            bottom: sample.bottom as u32,
             back: 1,
         };
         unsafe {
@@ -1021,23 +1067,43 @@ impl Capture {
             let row_bytes = w as usize * 4;
             let mut frame = target.lock();
             let src = mapped.pData as *const u8;
-            let row = |y: usize| std::slice::from_raw_parts(src.add(y * mapped.RowPitch as usize), row_bytes);
-            let same_size = frame.seq != 0 && frame.inner == inner && frame.width == w && frame.height == h && frame.bgra.len() == row_bytes * h as usize;
+            let h_usize = h as usize;
+            let raw_row = |y: usize| std::slice::from_raw_parts(src.add(y * mapped.RowPitch as usize), row_bytes);
+            let src_y = |y: usize| if axis == MirrorAxis::FlipY { h_usize - 1 - y } else { y };
+            let write_row = |dst: &mut [u8], y: usize| {
+                let r = raw_row(src_y(y));
+                if axis == MirrorAxis::FlipX {
+                    for (out_px, in_px) in dst.chunks_exact_mut(4).zip(r.chunks_exact(4).rev()) {
+                        out_px.copy_from_slice(in_px);
+                    }
+                } else {
+                    dst.copy_from_slice(r);
+                }
+            };
+            let row_matches = |old: &[u8], y: usize| {
+                let r = raw_row(src_y(y));
+                if axis == MirrorAxis::FlipX {
+                    old.chunks_exact(4).eq(r.chunks_exact(4).rev())
+                } else {
+                    old == r
+                }
+            };
+            let same_size = frame.seq != 0 && frame.inner == inner && frame.width == w && frame.height == h && frame.bgra.len() == row_bytes * h_usize;
             if same_size {
                 // One read of the mapped texture: only the rows from the first different one down are copied.
-                let first_diff = frame.bgra.chunks_exact(row_bytes).enumerate().find_map(|(y, old)| (old != row(y)).then_some(y));
+                let first_diff = frame.bgra.chunks_exact(row_bytes).enumerate().find_map(|(y, old)| (!row_matches(old, y)).then_some(y));
                 let Some(y0) = first_diff else {
                     self.screen.context.Unmap(&staging, 0);
                     return Ok(None);
                 };
                 for (dy, out) in frame.bgra[y0 * row_bytes..].chunks_exact_mut(row_bytes).enumerate() {
-                    out.copy_from_slice(row(y0 + dy));
+                    write_row(out, y0 + dy);
                 }
             } else {
                 // No-op (no allocation) unless the dock rect changed size.
-                frame.bgra.resize(row_bytes * h as usize, 0);
+                frame.bgra.resize(row_bytes * h_usize, 0);
                 for (y, out) in frame.bgra.chunks_exact_mut(row_bytes).enumerate() {
-                    out.copy_from_slice(row(y));
+                    write_row(out, y);
                 }
             }
             self.screen.context.Unmap(&staging, 0);
@@ -1209,10 +1275,7 @@ pub fn start(sink: Sink) {
                 // Snapshot mode reads the whole screen width once: later pill sizes re-point that still (`set_rect`).
                 let snap = SNAPSHOT.load(Ordering::SeqCst);
                 let dock_region = dock.and_then(|rect| {
-                    let mut wide = inflate(&rect, BLUR_MARGIN);
-                    if snap {
-                        (wide.left, wide.right) = (cap.desktop.left, cap.desktop.right);
-                    }
+                    let wide = inflate(&rect, BLUR_MARGIN);
                     Some((cap.local_rect(&wide)?, cap.local_rect(&rect)?))
                 });
                 // Settings: exactly its own rect (clamped to this output).
@@ -1231,8 +1294,9 @@ pub fn start(sink: Sink) {
                 // desktop never presents again, so the duplication is re-created below; its first
                 // AcquireNextFrame always returns the complete current image.
                 let dock_force = dock_region.is_some() && FORCE_FULL.load(Ordering::SeqCst);
-                // Give DWM time to apply a fresh exclusion (start, resume, snapshot) before taking the picture.
-                if dock_force && EXCLUDED_AT.lock().elapsed() < EXCLUDE_SETTLE {
+                // Give DWM time to apply a fresh exclusion (start, resume) before taking the picture.
+                // Capture-visible mode stays WDA_NONE and mirrors outside the dock, so no settle pause is needed.
+                if dock_force && !snap && EXCLUDED_AT.lock().elapsed() < EXCLUDE_SETTLE {
                     std::thread::sleep(Duration::from_millis(30));
                     continue;
                 }
@@ -1282,10 +1346,11 @@ pub fn start(sink: Sink) {
                 };
 
                 if let (Some(texture), Some((local, pill))) = (frame.texture.as_ref(), dock_region) {
+                    let (sample, axis) = if snap { mirror_sample_rect(&local, &cap.desktop) } else { (local, MirrorAxis::None) };
                     // After a republish the frame still holds the older region: a change in either refreshes it.
-                    let watch = cap.dock_read.map_or(local, |read| union(&read, &local));
+                    let watch = if snap { sample } else { cap.dock_read.map_or(local, |read| union(&read, &local)) };
                     if dock_force || frame.changed(&watch) || (frame.presented() && cap.read_at.elapsed() >= STALE_READ) {
-                        match cap.read_region(texture, &local, inner_rect(&local, &pill), 0, &LATEST) {
+                        match cap.read_region_from(texture, &local, &sample, axis, inner_rect(&local, &pill), 0, &LATEST) {
                             Ok(seq) => {
                                 cap.dock_read = Some(local);
                                 cap.read_at = Instant::now();
@@ -1294,13 +1359,6 @@ pub fn start(sink: Sink) {
                                 }
                                 if let Some(seq) = seq {
                                     notify("dock", "glass:frame", seq);
-                                }
-                                // Snapshot taken: the dock shows in captures again, the duplication parks.
-                                if dock_force && SNAPSHOT.load(Ordering::SeqCst) {
-                                    let d = cap.desktop;
-                                    *SNAP_READ.lock() = Some(RECT { left: local.left + d.left, top: local.top + d.top, right: local.right + d.left, bottom: local.bottom + d.top });
-                                    SNAP_DONE.store(true, Ordering::SeqCst);
-                                    apply_affinity();
                                 }
                             }
                             Err(err) => set_status(&format!("error: {err}")),
@@ -1482,6 +1540,34 @@ mod tests {
         assert_eq!(&px[0..12], &px[12..24]);
         assert_eq!(&px[0..4], &[20, 20, 20, 20]);
         fill_from_above(&mut px, 3, 3, (5, 5, 9, 9));
+    }
+
+    #[test]
+    fn mirror_sample_rect_clears_dock_on_every_edge_and_stays_in_bounds() {
+        let desktop = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let bottom = RECT { left: 0, top: 900, right: 1920, bottom: 1080 };
+        let (sb, ab) = mirror_sample_rect(&bottom, &desktop);
+        assert_eq!(ab, MirrorAxis::FlipY);
+        assert_eq!((sb.right - sb.left, sb.bottom - sb.top), (1920, 180));
+        assert!(sb.top >= 0 && sb.bottom <= bottom.top - MIRROR_CLEAR_PX);
+
+        let top = RECT { left: 200, top: 0, right: 1720, bottom: 160 };
+        let (st, at) = mirror_sample_rect(&top, &desktop);
+        assert_eq!(at, MirrorAxis::FlipY);
+        assert_eq!((st.right - st.left, st.bottom - st.top), (1520, 160));
+        assert!(st.top >= top.bottom + MIRROR_CLEAR_PX && st.bottom <= 1080);
+
+        let right = RECT { left: 1760, top: 100, right: 1920, bottom: 980 };
+        let (sr, ar) = mirror_sample_rect(&right, &desktop);
+        assert_eq!(ar, MirrorAxis::FlipX);
+        assert_eq!((sr.right - sr.left, sr.bottom - sr.top), (160, 880));
+        assert!(sr.left >= 0 && sr.right <= right.left - MIRROR_CLEAR_PX);
+
+        let left = RECT { left: 0, top: 100, right: 160, bottom: 980 };
+        let (sl, al) = mirror_sample_rect(&left, &desktop);
+        assert_eq!(al, MirrorAxis::FlipX);
+        assert_eq!((sl.right - sl.left, sl.bottom - sl.top), (160, 880));
+        assert!(sl.left >= left.right + MIRROR_CLEAR_PX && sl.right <= 1920);
     }
 
     #[test]
