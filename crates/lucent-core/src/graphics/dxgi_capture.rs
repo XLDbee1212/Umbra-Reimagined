@@ -561,24 +561,42 @@ fn inflate(rect: &RECT, by: i32) -> RECT {
 }
 
 /// Core strip of the dock closest to its screen edge (excluding wave headroom above the bar), used to detect
-/// whether any non-reserved app window actually extends behind the dock itself.
-fn dock_core_band(pill: &RECT, monitor: &RECT) -> RECT {
+/// whether any non-reserved app window actually extends behind the dock itself. When Reserve Space shrinks
+/// `work` away from `monitor`, anchor strictly past `work` (+2 px) so maximized apps stopping at the reserved
+/// work area edge never falsely trigger overlapping-window capture.
+fn dock_core_band(pill: &RECT, monitor: &RECT, work: &RECT) -> RECT {
     let pw = pill.right - pill.left;
     let ph = pill.bottom - pill.top;
     if pw >= ph {
-        let band = ph.min(56).max(8);
         if pill.top + pill.bottom >= monitor.top + monitor.bottom {
-            RECT { left: pill.left, top: (pill.bottom - band).max(pill.top), right: pill.right, bottom: pill.bottom }
+            let top = if work.bottom < monitor.bottom {
+                (work.bottom + 2).min(monitor.bottom)
+            } else {
+                (pill.bottom - ph.min(44).max(8)).max(pill.top)
+            };
+            RECT { left: pill.left, top, right: pill.right, bottom: monitor.bottom }
         } else {
-            RECT { left: pill.left, top: pill.top, right: pill.right, bottom: (pill.top + band).min(pill.bottom) }
+            let bottom = if work.top > monitor.top {
+                (work.top - 2).max(monitor.top)
+            } else {
+                (pill.top + ph.min(44).max(8)).min(pill.bottom)
+            };
+            RECT { left: pill.left, top: monitor.top, right: pill.right, bottom }
         }
+    } else if pill.left + pill.right >= monitor.left + monitor.right {
+        let left = if work.right < monitor.right {
+            (work.right + 2).min(monitor.right)
+        } else {
+            (pill.right - pw.min(44).max(8)).max(pill.left)
+        };
+        RECT { left, top: pill.top, right: monitor.right, bottom: pill.bottom }
     } else {
-        let band = pw.min(56).max(8);
-        if pill.left + pill.right >= monitor.left + monitor.right {
-            RECT { left: (pill.right - band).max(pill.left), top: pill.top, right: pill.right, bottom: pill.bottom }
+        let right = if work.left > monitor.left {
+            (work.left - 2).max(monitor.left)
         } else {
-            RECT { left: pill.left, top: pill.top, right: (pill.left + band).min(pill.right), bottom: pill.bottom }
-        }
+            (pill.left + pw.min(44).max(8)).min(pill.right)
+        };
+        RECT { left: monitor.left, top: pill.top, right, bottom: pill.bottom }
     }
 }
 
@@ -798,7 +816,7 @@ fn collect_overlapping_windows(core_band: &RECT, own_pid: u32) -> Vec<(HWND, REC
     ctx.out
 }
 
-fn monitor_rect_for(rect: &RECT) -> Option<RECT> {
+fn monitor_info_for(rect: &RECT) -> Option<(RECT, RECT)> {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
     let pt = POINT { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
     let hm = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
@@ -806,7 +824,7 @@ fn monitor_rect_for(rect: &RECT) -> Option<RECT> {
         return None;
     }
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    unsafe { GetMonitorInfoW(hm, &mut info) }.as_bool().then_some(info.rcMonitor)
+    unsafe { GetMonitorInfoW(hm, &mut info) }.as_bool().then_some((info.rcMonitor, info.rcWork))
 }
 
 fn grab_backdrop_once(slot: &mut Option<BackdropGrabber>, pill: &RECT, target: &Mutex<FrameBuffer>, own_pid: u32) -> Result<Option<u64>, String> {
@@ -814,7 +832,7 @@ fn grab_backdrop_once(slot: &mut Option<BackdropGrabber>, pill: &RECT, target: &
     use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
     const PW_RENDERFULLCONTENT: u32 = 2;
 
-    let monitor = monitor_rect_for(pill).ok_or("no monitor for dock")?;
+    let (monitor, work) = monitor_info_for(pill).ok_or("no monitor for dock")?;
     let wide = inflate(pill, BLUR_MARGIN);
     let cap = RECT {
         left: wide.left.max(monitor.left),
@@ -838,7 +856,7 @@ fn grab_backdrop_once(slot: &mut Option<BackdropGrabber>, pill: &RECT, target: &
             drew |= PrintWindow(wp_hwnd, grabber.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
         }
     }
-    let core = dock_core_band(pill, &monitor);
+    let core = dock_core_band(pill, &monitor, &work);
     for (hwnd, wr) in collect_overlapping_windows(&core, own_pid) {
         unsafe {
             let _ = SetViewportOrgEx(grabber.dc, wr.left - cap.left, wr.top - cap.top, None);
@@ -1843,12 +1861,13 @@ mod tests {
     #[test]
     fn dock_core_band_stays_in_reserved_edge_strip_without_wave_headroom() {
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-        // Bottom dock whose capture rect was inflated upward by WAVE_MAX (74 px): core band stays in the bottom 56 px.
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1033 };
+        // Bottom dock (47 px reserved work area) inflated upward by WAVE_MAX or a menu: core stays strictly past work.bottom.
         let pill_with_wave = RECT { left: 0, top: 950, right: 1920, bottom: 1080 };
-        let core = dock_core_band(&pill_with_wave, &mon);
-        assert_eq!(core, RECT { left: 0, top: 1024, right: 1920, bottom: 1080 });
-        // Maximized app stopping at reserved work area (y = 1008) must NOT intersect the dock core band.
-        let maximized_app = RECT { left: 0, top: 0, right: 1920, bottom: 1008 };
+        let core = dock_core_band(&pill_with_wave, &mon, &work);
+        assert_eq!(core, RECT { left: 0, top: 1035, right: 1920, bottom: 1080 });
+        // Maximized apps (Discord/Chrome stopping at y = 1033) must NOT intersect the dock core band.
+        let maximized_app = RECT { left: 0, top: 0, right: 1920, bottom: 1033 };
         assert!(!intersects(&maximized_app, &core));
         // A window actually dragged behind the dock (y = 1060) DOES intersect.
         let behind = RECT { left: 200, top: 400, right: 900, bottom: 1060 };

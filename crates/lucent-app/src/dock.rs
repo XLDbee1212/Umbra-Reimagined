@@ -1018,8 +1018,8 @@ impl Dock {
         // the same missing height twice.
         let mut extra = POPUP_ROOM - COMPACT_ROOM;
         if let Some(menu) = &self.menu {
-            // Match the menu's 4 px cursor gap and 8 px outer margin.
-            extra = extra.max(menu.rect[3] + 12.0 - COMPACT_ROOM);
+            // Match the menu's 8 px gap outside the dock and 8 px outer margin.
+            extra = extra.max(menu.rect[3] + 16.0 - COMPACT_ROOM);
         }
         let need = self.widgets.room_needed();
         if need > 0.5 {
@@ -3630,6 +3630,16 @@ impl Dock {
         }
     }
 
+    /// Anchor a context menu cleanly outside the dock pill on horizontal bars so it never covers taskbar icons.
+    fn menu_anchor(&self, at: (f32, f32)) -> (f32, f32) {
+        if self.side() {
+            return at;
+        }
+        let pill = self.pill();
+        let y = if self.top() { at.1.max(pill[1] + pill[3] + 4.0) } else { at.1.min(pill[1] - 4.0) };
+        (at.0, y)
+    }
+
     fn open_menu(&mut self, key: Option<Key>, at: (f32, f32), m: &mut dyn Measure, s: f32) {
         self.close_preview();
         if let Some(Key::App(id)) = &key {
@@ -3674,7 +3684,8 @@ impl Dock {
         let style = TextStyle { size: MENU_FONT * s, weight: 400, icons: false };
         let label_w = entries.iter().map(|e| m.measure(&e.label, style)[0] / s).fold(0.0, f32::max);
         let title = app.map(|a| menu::Title { label: a.name.clone(), icon_key: a.icon_key.clone() });
-        self.menu = Some(Menu::placed(target, entries, label_w, at, self.window, self.rtl(), self.top(), title));
+        let anchor = self.menu_anchor(at);
+        self.menu = Some(Menu::placed(target, entries, label_w, anchor, self.window, self.rtl(), self.top(), title));
     }
 
     /// Shift pressed or released over the bar: the next right click on an icon opens the app's extended menu.
@@ -3697,7 +3708,8 @@ impl Dock {
         let head_w = m.measure(&title.label, TextStyle { size: MENU_FONT * s + 4.0, weight: 600, icons: false })[0] / s + menu::LABEL_X;
         let label_w = entries.iter().map(|e| m.measure(&e.label, style)[0] / s).fold(head_w, f32::max);
         self.close_preview();
-        self.menu = Some(Menu::placed(target, entries, label_w, at, self.window, self.rtl(), self.top(), Some(title)));
+        let anchor = self.menu_anchor(at);
+        self.menu = Some(Menu::placed(target, entries, label_w, anchor, self.window, self.rtl(), self.top(), Some(title)));
     }
 
     /// The app whose menu just opened, to read its jump list off the UI thread: its id, what its icon launches, its exe
