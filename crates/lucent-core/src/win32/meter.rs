@@ -35,10 +35,18 @@ pub fn exe_key(name: &str) -> String {
     base.strip_suffix(".exe").map(str::to_string).unwrap_or(base)
 }
 
-/// The SMTC source and a mixer exe are the same app: equal keys, or a reverse-domain AUMID ending in the exe's name
-/// (Liner reports « com.hkamori.liner », its session is « liner.exe »).
+/// The SMTC source and a mixer exe are the same app: equal keys, reverse-domain AUMID ending in the exe's name
+/// (Liner reports « com.hkamori.liner », its session is « liner.exe »), Chromium PWAs (`msedge._crx_...`),
+/// Store Media Player (`microsoft.zunemusic` -> `microsoft.media.player`), or Firefox 16-hex AUMIDs.
 pub fn same_app(source: &str, exe: &str) -> bool {
-    !exe.is_empty() && (source == exe || source.rsplit('.').next() == Some(exe))
+    if exe.is_empty() || source.is_empty() {
+        return false;
+    }
+    source == exe
+        || source.rsplit('.').next() == Some(exe)
+        || source.split('.').next() == Some(exe)
+        || (source.contains("zunemusic") && exe == "microsoft.media.player")
+        || (source.len() == 16 && source.bytes().all(|b| b.is_ascii_hexdigit()) && exe == "firefox")
 }
 
 /// The playing app's peak level now, 0..1 (`source`: its `exe_key`, empty = silent). Starts the sampler on first use.

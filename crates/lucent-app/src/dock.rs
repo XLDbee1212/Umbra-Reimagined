@@ -42,9 +42,10 @@ const COMPACT_ROOM: f32 = 70.0;
 /// stays inside the room the window keeps beyond the bar (`PAD + COMPACT_ROOM`).
 pub const WAVE_MAX: f32 = 74.0;
 
-/// Height of the music's crests (CSS px): the slider scales it, the beat (0..2) drives it.
+/// Height of the music's crests (CSS px): the slider scales it, the beat (0..2) drives it with a punchier mid-range knee.
 fn wave_height(beat: f32, strength: f32) -> f32 {
-    WAVE_MAX * strength.clamp(0.0, 2.0) / 2.0 * (beat / 2.0).clamp(0.0, 1.0).powf(0.8)
+    let x = (beat / 2.0).clamp(0.0, 1.0);
+    WAVE_MAX * strength.clamp(0.0, 2.0) / 2.0 * (1.0 - (1.0 - x).powf(2.2))
 }
 
 /// A player turned down low moves the glass as much as a loud one: `top` = its loudest level of the last seconds.
@@ -805,7 +806,7 @@ impl Dock {
         let Some(f) = &self.fold else { return self.target_pill() };
         let rest = self.target_pill();
         let mut c = f.col;
-        c[0] = if self.top() { rest[1] } else { rest[1] + rest[3] - c[2] };
+        c[0] = if self.top() { rest[1] } else { self.screen.0 - (self.window.1 - (rest[1] + rest[3])) - c[2] };
         c
     }
 
@@ -827,7 +828,8 @@ impl Dock {
                 Some(Slot { v, hidden: matches!(it.node, Node::Separator | Node::Empty) })
             })
             .collect();
-        let popups: Vec<[f32; 4]> = self.menu.as_ref().map(|m| m.rect).into_iter().chain(self.widgets.flyout_rect()).chain(self.preview.as_ref().map(|pv| pv.rect)).collect();
+        // Order popups back-to-front so an open context menu stays topmost when folded on a side bar.
+        let popups: Vec<[f32; 4]> = self.widgets.flyout_rect().into_iter().chain(self.preview.as_ref().map(|pv| pv.rect)).chain(self.menu.as_ref().map(|m| m.rect)).collect();
         Some(Fold::new(self.top(), pill, &slots, &popups, self.screen, self.window.1, self.size.padding + 2.0, self.size.gap.max(4.0)))
     }
 
@@ -1853,6 +1855,7 @@ impl Dock {
         let mut strip = self.strip();
         let start_w = if self.side() { 1.0 } else { self.settings.start_button_width as f32 };
         let mut moving = false;
+        let mut balanced = false;
         if self.settings.auto_balance_search && !self.side() {
             let apps_pos = strip.iter().position(|e| matches!(e, Strip::Apps(_)));
             let search_pos = strip.iter().position(|e| {
@@ -1872,13 +1875,15 @@ impl Dock {
                             } else {
                                 moving |= approach(&mut self.search_w, target, k, 0.05);
                             }
-                            *w = target;
-                            self.widgets.widths[wi] = target;
+                            *w = self.search_w;
+                            self.widgets.widths[wi] = self.search_w;
+                            balanced = true;
                         }
                     }
                 }
             }
-        } else {
+        }
+        if !balanced {
             self.search_w = 0.0;
         }
         let _ = rtl;
@@ -2174,6 +2179,7 @@ impl Dock {
             fades: self.fades(1),
             widgets: self.widget_scroll_ids.clone(),
         });
+        self.widgets.max_window_h = (!self.side() && self.max_room > 0.0).then(|| self.compact_height() + self.max_room);
         let mut wf = widgets::Frame { painter: &mut p, lyric: None, acts: Vec::new(), moving: false, wake: None };
         // Flyouts paint over opaque dark `menu` surfaces, so the bar's own ink stays on the bar only.
         self.widgets.paint(&mut wf, &parts, base_theme, m, &tiles, self.window, dt);
@@ -2663,58 +2669,76 @@ impl Dock {
             let cur_a = swap_e * a;
             let ty = cy + (1.0 - swap_e) * travel;
             if cur_a > 0.005 {
-                let s = p.s;
-                let text_l_px = (lx * s).round();
-                let text_r_px = ((lx + tw) * s).ceil();
-                // Snap band cuts to exact integer physical pixels (+0.01/-0.01 inset defeats text.rs floor/ceil
-                // 1-px overlap seams across fractional DPI scales).
-                let draw_px_band = |p: &mut Painter, m: &mut dyn Measure, px0: f32, px1: f32, alpha: f32| {
-                    let i0 = px0.round();
-                    let i1 = px1.round();
-                    if i1 - i0 < 1.0 || alpha <= 0.005 {
-                        return;
+                if self.lyric.text == "• • •" {
+                    // Instrumental break: three softly breathing dots pulsing in wave order.
+                    let phase = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f32() * 3.2);
+                    let dot_r = 2.6;
+                    let spacing = 11.0;
+                    let cx0 = inner_x + inner_w * 0.5;
+                    for i in 0..3 {
+                        let pulse = 0.5 + 0.5 * (phase - i as f32 * 0.95).sin();
+                        let da = cur_a * (0.32 + 0.68 * pulse);
+                        let dr = dot_r * (0.88 + 0.22 * pulse);
+                        let dx = cx0 + (i as f32 - 1.0) * spacing;
+                        p.quad(Quad::new(dx - dr, ty - dr, dr * 2.0, dr * 2.0, with_alpha(t.text, da)).radius(dr));
                     }
-                    let x0 = (i0 + 0.01) / s;
-                    let x1 = (i1 - 0.01) / s;
-                    p.clipped([x0, ty - h, (x1 - x0).max(0.0), 2.0 * h], |p| {
-                        p.text(m, &self.lyric.text, font, 600, false, lx, ty, false, with_alpha(t.text, alpha));
-                    });
-                };
-                if lit >= 0.999 {
-                    p.text(m, &self.lyric.text, font, 600, false, lx, ty, false, with_alpha(t.text, cur_a));
-                } else if lit <= 0.001 {
-                    p.text(m, &self.lyric.text, font, 600, false, lx, ty, false, with_alpha(t.text, cur_a * DIM_ALPHA));
+                    if self.lyric.playing {
+                        wake = Some(1.0 / 30.0);
+                    }
                 } else {
-                    let span_px = (text_r_px - text_l_px).max(1.0);
-                    let feather_px = (FEATHER * s).round().max(FEATHER_STEPS as f32);
-                    let edge_px = text_l_px + span_px * lit;
-                    let solid_end = (edge_px - feather_px * 0.5).clamp(text_l_px, text_r_px).round();
-                    let dim_start = (edge_px + feather_px * 0.5).clamp(text_l_px, text_r_px).round();
-                    let map_band = |p0: f32, p1: f32| {
-                        if rtl { (text_l_px + (text_r_px - p1), text_l_px + (text_r_px - p0)) } else { (p0, p1) }
+                    let s = p.s;
+                    let text_l_px = (lx * s).round();
+                    let text_r_px = ((lx + tw) * s).ceil();
+                    // Snap band cuts to exact integer physical pixels (+0.01/-0.01 inset defeats text.rs floor/ceil
+                    // 1-px overlap seams across fractional DPI scales).
+                    let draw_px_band = |p: &mut Painter, m: &mut dyn Measure, px0: f32, px1: f32, alpha: f32| {
+                        let i0 = px0.round();
+                        let i1 = px1.round();
+                        if i1 - i0 < 1.0 || alpha <= 0.005 {
+                            return;
+                        }
+                        let x0 = (i0 + 0.01) / s;
+                        let x1 = (i1 - 0.01) / s;
+                        p.clipped([x0, ty - h, (x1 - x0).max(0.0), 2.0 * h], |p| {
+                            p.text(m, &self.lyric.text, font, 600, false, lx, ty, false, with_alpha(t.text, alpha));
+                        });
                     };
-                    let (a0, a1) = map_band(text_l_px, solid_end);
-                    draw_px_band(p, m, a0, a1, cur_a);
-                    let fspan = dim_start - solid_end;
-                    if fspan >= 1.0 {
-                        let mut prev_cut = solid_end;
-                        for i in 0..FEATHER_STEPS {
-                            let next_cut = if i + 1 == FEATHER_STEPS {
-                                dim_start
-                            } else {
-                                (solid_end + fspan * ((i + 1) as f32 / FEATHER_STEPS as f32)).round()
-                            };
-                            if next_cut > prev_cut {
-                                let mid = ((prev_cut + next_cut) * 0.5 - solid_end) / fspan;
-                                let k = DIM_ALPHA + (1.0 - DIM_ALPHA) * (1.0 - smoothstep01(mid));
-                                let (b0, b1) = map_band(prev_cut, next_cut);
-                                draw_px_band(p, m, b0, b1, cur_a * k);
-                                prev_cut = next_cut;
+                    if lit >= 0.999 {
+                        p.text(m, &self.lyric.text, font, 600, false, lx, ty, false, with_alpha(t.text, cur_a));
+                    } else if lit <= 0.001 {
+                        p.text(m, &self.lyric.text, font, 600, false, lx, ty, false, with_alpha(t.text, cur_a * DIM_ALPHA));
+                    } else {
+                        let span_px = (text_r_px - text_l_px).max(1.0);
+                        let feather_px = (FEATHER * s).round().max(FEATHER_STEPS as f32);
+                        let edge_px = text_l_px + span_px * lit;
+                        let solid_end = (edge_px - feather_px * 0.5).clamp(text_l_px, text_r_px).round();
+                        let dim_start = (edge_px + feather_px * 0.5).clamp(text_l_px, text_r_px).round();
+                        let map_band = |p0: f32, p1: f32| {
+                            if rtl { (text_l_px + (text_r_px - p1), text_l_px + (text_r_px - p0)) } else { (p0, p1) }
+                        };
+                        let (a0, a1) = map_band(text_l_px, solid_end);
+                        draw_px_band(p, m, a0, a1, cur_a);
+                        let fspan = dim_start - solid_end;
+                        if fspan >= 1.0 {
+                            let mut prev_cut = solid_end;
+                            for i in 0..FEATHER_STEPS {
+                                let next_cut = if i + 1 == FEATHER_STEPS {
+                                    dim_start
+                                } else {
+                                    (solid_end + fspan * ((i + 1) as f32 / FEATHER_STEPS as f32)).round()
+                                };
+                                if next_cut > prev_cut {
+                                    let mid = ((prev_cut + next_cut) * 0.5 - solid_end) / fspan;
+                                    let k = DIM_ALPHA + (1.0 - DIM_ALPHA) * (1.0 - smoothstep01(mid));
+                                    let (b0, b1) = map_band(prev_cut, next_cut);
+                                    draw_px_band(p, m, b0, b1, cur_a * k);
+                                    prev_cut = next_cut;
+                                }
                             }
                         }
+                        let (c0, c1) = map_band(dim_start, text_r_px);
+                        draw_px_band(p, m, c0, c1, cur_a * DIM_ALPHA);
                     }
-                    let (c0, c1) = map_band(dim_start, text_r_px);
-                    draw_px_band(p, m, c0, c1, cur_a * DIM_ALPHA);
                 }
             }
         });
@@ -2771,10 +2795,10 @@ impl Dock {
             None => p.quad(Quad::new(r[0], r[1], r[2], r[3], t.track).radius(r[2] * 0.22).opacity(a)),
         };
         for (i, it) in pv.items.iter().enumerate() {
-            let [ix, iy, iw, _] = it.rect;
+            let [ix, iy, iw, ih] = it.rect;
             let hovered = pv.hover == Some(i);
             if hovered {
-                p.quad(Quad::new(ix, iy, iw, preview::ITEM_H, t.card_hover).radius(preview::ITEM_RADIUS).opacity(a));
+                p.quad(Quad::new(ix, iy, iw, ih, t.card_hover).radius(preview::ITEM_RADIUS).opacity(a));
             }
             // Title row: app icon, title, then the close button while hovered (mirrored right to left).
             let cy = iy + preview::ITEM_PAD + preview::TITLE_H / 2.0;
@@ -3092,6 +3116,10 @@ impl Dock {
     }
 
     pub fn pointer_down(&mut self, button: Button, p: (f32, f32), app_click: Option<ModifiedAppClick>) {
+        // Never overwrite an active left-button drag with a stray secondary click.
+        if button != Button::Left && (self.drag.is_some() || self.wdrag.is_some() || self.adrag.is_some() || self.sdrag.is_some() || self.pull.is_some() || self.grab.is_some() || self.resize.is_some()) {
+            return;
+        }
         let screen = p;
         let p = self.unfold(p);
         let app_click = app_click.filter(|_| {
@@ -3151,9 +3179,10 @@ impl Dock {
         if in_capsule(self.pill(), self.radius(), p) {
             let mut key = self.key_at(p).or_else(|| self.separator_at(p).then_some(Key::Separator));
             if button == Button::Left {
-                // Its top and bottom rims grab the bar too: icons and widgets fill the whole height otherwise.
+                // Its top and bottom rims grab the bar too (capped to bar padding so compact seek bars stay clickable).
                 let pill = self.pill();
-                if !self.settings.full_bar() && !self.settings.side() && (p.1 < pill[1] + GRAB_RIM || p.1 > pill[1] + pill[3] - GRAB_RIM) {
+                let rim = GRAB_RIM.min(self.size.padding);
+                if !self.settings.full_bar() && !self.settings.side() && (p.1 < pill[1] + rim || p.1 > pill[1] + pill[3] - rim) {
                     key = None;
                     // The widget under the rim must not read this press as its own click.
                     self.widgets.input.press_at = None;
@@ -3276,80 +3305,82 @@ impl Dock {
         let p = self.unfold(p);
         self.cursor = p;
         self.widgets.input.pointer_up(button, p);
-        if self.sbar.take().is_some() {
+        if button == Button::Left && self.sbar.take().is_some() {
             return None;
         }
         if std::mem::take(&mut self.swallow) {
             self.press = None;
             return None;
         }
-        if let Some(a) = self.adrag.take() {
-            self.press = None;
-            return self.drop_apps(a.x - a.start);
-        }
-        if let Some(a) = self.sdrag.take() {
-            self.press = None;
-            return self.drop_start(a.x - a.start);
-        }
-        if self.wdrag.is_some() {
-            self.press = None;
-            self.widgets.input.press_at = None;
-            let target = self.widget_target();
-            let d = self.wdrag.take()?;
-            let (from, to) = target?;
-            if from == to {
-                return None;
-            }
-            let slots = self.widget_slots();
-            let inst = |k: usize| self.widgets.items.get(k).map(|it| it.instance.clone());
-            return Some(Command::MoveWidget(inst(d.k)?, inst(slots.get(to)?.0)?, to > from));
-        }
-        if let Some(pl) = self.pull.take() {
-            self.press = None;
-            self.widgets.input.press_at = None;
-            if !pl.out {
-                // Let go near the bar: the drop flows back into its slot.
-                let lift = if self.top() { p.1 - pl.at.1 } else { pl.at.1 - p.1 };
-                if lift > 2.0 {
-                    let th = widgets::tile_height(&self.size);
-                    let from = lift.min(DROP_REACH - self.size.height * 0.5 - th * 0.5);
-                    let x = self.pos.get(&Key::Widget(pl.k)).copied().unwrap_or(0.0);
-                    self.melt = Some(Melt { x, size: th, t: 0.0, out: false, key: Some(pl.k), from, sx: x + p.0 - pl.at.0 });
-                }
-                return None;
-            }
-            // The app strip, tray and other auto-width widgets cannot stand alone: pulling them off removes them.
-            let item = self.widgets.items.get(pl.k)?.clone();
-            let removed = self.remove_widget(pl.k);
-            // The card lands where its ghost was drawn: the tile moved by the pointer travel.
-            let r = self.widgets.tiles.get(pl.k).copied().unwrap_or([p.0, p.1, 0.0, 0.0]);
-            let at = (r[0] + p.0 - pl.at.0, r[1] + p.1 - pl.at.1);
-            return if item.span == Span::Auto { removed } else { Some(Command::FloatWidget(item, at)) };
-        }
-        if let Some(rz) = self.resize.take() {
-            self.press = None;
-            if let Some(k) = rz.widget {
-                let it = self.widgets.items.get(k)?;
-                return (it.span.units() != rz.tiles).then(|| Command::SetSpan(it.instance.clone(), it.span));
-            }
-            if let Some(id) = rz.frame {
-                let note = self.widgets.data.get(&format!("note:{id}")).as_str().unwrap_or_default().to_string();
-                return Some(Command::SaveNote(id, note));
-            }
-            return Some(Command::Apply(NewSettings(Box::new(self.settings.clone()))));
-        }
-        if let Some(g) = self.grab.take() {
-            if g.moved {
+        if button == Button::Left {
+            if let Some(a) = self.adrag.take() {
                 self.press = None;
-                // Dropped past the middle of the screen: it snaps to the other edge, as far from it as it was from the
-                // middle (Lucent's Â« faire glisser le dock verticalement pour l'ancrer en haut ou en bas Â»).
-                let span = self.max_room + self.room + self.window_height() - self.room;
-                let off = self.settings.dock_offset as f32;
-                if g.free.is_none() && off + self.size.height / 2.0 > span / 2.0 {
-                    self.settings.position = if self.top() { "bottom" } else { "top" }.into();
-                    self.settings.dock_offset = (span - off - self.size.height - 2.0 * PAD).clamp(0.0, lucent_core::storage::settings::MAX_DOCK_OFFSET as f32) as f64;
+                return self.drop_apps(a.x - a.start);
+            }
+            if let Some(a) = self.sdrag.take() {
+                self.press = None;
+                return self.drop_start(a.x - a.start);
+            }
+            if self.wdrag.is_some() {
+                self.press = None;
+                self.widgets.input.press_at = None;
+                let target = self.widget_target();
+                let d = self.wdrag.take()?;
+                let (from, to) = target?;
+                if from == to {
+                    return None;
+                }
+                let slots = self.widget_slots();
+                let inst = |k: usize| self.widgets.items.get(k).map(|it| it.instance.clone());
+                return Some(Command::MoveWidget(inst(d.k)?, inst(slots.get(to)?.0)?, to > from));
+            }
+            if let Some(pl) = self.pull.take() {
+                self.press = None;
+                self.widgets.input.press_at = None;
+                if !pl.out {
+                    // Let go near the bar: the drop flows back into its slot.
+                    let lift = if self.top() { p.1 - pl.at.1 } else { pl.at.1 - p.1 };
+                    if lift > 2.0 {
+                        let th = widgets::tile_height(&self.size);
+                        let from = lift.min(DROP_REACH - self.size.height * 0.5 - th * 0.5);
+                        let x = self.pos.get(&Key::Widget(pl.k)).copied().unwrap_or(0.0);
+                        self.melt = Some(Melt { x, size: th, t: 0.0, out: false, key: Some(pl.k), from, sx: x + p.0 - pl.at.0 });
+                    }
+                    return None;
+                }
+                // The app strip, tray and other auto-width widgets cannot stand alone: pulling them off removes them.
+                let item = self.widgets.items.get(pl.k)?.clone();
+                let removed = self.remove_widget(pl.k);
+                // The card lands where its ghost was drawn: the tile moved by the pointer travel.
+                let r = self.widgets.tiles.get(pl.k).copied().unwrap_or([p.0, p.1, 0.0, 0.0]);
+                let at = (r[0] + p.0 - pl.at.0, r[1] + p.1 - pl.at.1);
+                return if item.span == Span::Auto { removed } else { Some(Command::FloatWidget(item, at)) };
+            }
+            if let Some(rz) = self.resize.take() {
+                self.press = None;
+                if let Some(k) = rz.widget {
+                    let it = self.widgets.items.get(k)?;
+                    return (it.span.units() != rz.tiles).then(|| Command::SetSpan(it.instance.clone(), it.span));
+                }
+                if let Some(id) = rz.frame {
+                    let note = self.widgets.data.get(&format!("note:{id}")).as_str().unwrap_or_default().to_string();
+                    return Some(Command::SaveNote(id, note));
                 }
                 return Some(Command::Apply(NewSettings(Box::new(self.settings.clone()))));
+            }
+            if let Some(g) = self.grab.take() {
+                if g.moved {
+                    self.press = None;
+                    // Dropped past the middle of the screen: it snaps to the other edge, as far from it as it was from the
+                    // middle (Lucent's « faire glisser le dock verticalement pour l'ancrer en haut ou en bas »).
+                    let span = self.max_room + self.room + self.window_height() - self.room;
+                    let off = self.settings.dock_offset as f32;
+                    if g.free.is_none() && off + self.size.height / 2.0 > span / 2.0 {
+                        self.settings.position = if self.top() { "bottom" } else { "top" }.into();
+                        self.settings.dock_offset = (span - off - self.size.height - 2.0 * PAD).clamp(0.0, lucent_core::storage::settings::MAX_DOCK_OFFSET as f32) as f64;
+                    }
+                    return Some(Command::Apply(NewSettings(Box::new(self.settings.clone()))));
+                }
             }
         }
         if let Some(press) = self.preview_press.take() {
@@ -3382,16 +3413,20 @@ impl Dock {
             if menu.contains(p) {
                 let row = menu.row_at(p)?;
                 let (target, action) = (menu.target.clone(), menu.entries[row].action);
-                // First click on Â« DÃ©sinstaller Â»: the row asks for confirmation and the menu stays open.
+                // First click on « Désinstaller »: the row asks for confirmation and widens the menu so the name fits.
                 if action == menu::Action::Uninstall {
                     let name = match &target {
                         Target::App(id) => self.apps.iter().find(|a| &a.id == id).map(|a| a.name.clone()).unwrap_or_default(),
                         _ => String::new(),
                     };
                     let label = lucent_core::i18n::ui_fill(self.lang, "apps.uninstallConfirm", &[("name", &name)]);
-                    if let Some(m) = self.menu.as_mut() {
-                        m.entries[row].action = menu::Action::UninstallConfirm;
-                        m.entries[row].label = label.into();
+                    if let Some(mut old) = self.menu.take() {
+                        old.entries[row].action = menu::Action::UninstallConfirm;
+                        old.entries[row].label = label.into();
+                        let style = TextStyle { size: MENU_FONT * s, weight: 400, icons: false };
+                        let label_w = old.entries.iter().map(|e| m.measure(&e.label, style)[0] / s).fold(0.0, f32::max);
+                        let at = old.anchor();
+                        self.menu = Some(Menu::placed(old.target, old.entries, label_w, at, self.window, self.rtl(), self.top(), old.title));
                     }
                     return None;
                 }
@@ -3418,10 +3453,10 @@ impl Dock {
             self.menu = None;
             return None;
         }
-        let press = self.press.take()?;
-        if press.button != button {
+        if self.press.as_ref().is_none_or(|pr| pr.button != button) {
             return None;
         }
+        let press = self.press.take()?;
         if let Some(d) = self.drag.take() {
             return self.drop_drag(d);
         }
@@ -3452,16 +3487,22 @@ impl Dock {
                     let a = self.apps.iter().find(|a| a.id == id)?;
                     (!a.windows.is_empty()).then(|| Command::Kill(a.windows.iter().map(|w| w.hwnd).collect()))
                 }
-                // Middle click on a widget: it melts out of the bar, like « Retirer ».
-                Key::Widget(k) if self.key_at(p) == Some(Key::Widget(k)) && !self.settings.lock_widgets => self.remove_widget(k),
+                // Middle click on a widget: melts it out of the bar (except media/volume which middle-click to mute).
+                Key::Widget(k)
+                    if self.key_at(p) == Some(Key::Widget(k))
+                        && !self.settings.lock_widgets
+                        && !self.widgets.items.get(k).is_some_and(|it| matches!(it.widget.as_str(), "volume" | "media")) =>
+                {
+                    self.remove_widget(k)
+                }
                 _ => None,
             },
         }
     }
 
-    /// Whether the Win-key target (Start menu, or Search when `win_key_opens_search` is on) is open.
+    /// Whether the Win-key target (Start menu, or Search when `win_key_search` / `win_key_opens_search` is on) is open.
     pub fn win_target_open(&self) -> bool {
-        if self.settings.win_key_opens_search { self.search_open() } else { self.widgets.menu_open() }
+        if self.settings.win_key_search || self.settings.win_key_opens_search { self.search_open() } else { self.widgets.menu_open() }
     }
 
     /// Open or close the Start menu (clicking the Lucent/Start mark); true = now open.
@@ -3483,9 +3524,9 @@ impl Dock {
         self.widgets.toggle_search().unwrap_or_else(|| self.widgets.toggle_menu())
     }
 
-    /// Open or close the Windows-key target (Search when `win_key_opens_search` is on, else Start menu).
+    /// Open or close the Windows-key target (Search when `win_key_search` / `win_key_opens_search` is on, else Start menu).
     pub fn toggle_win_key(&mut self) -> bool {
-        if self.settings.win_key_opens_search {
+        if self.settings.win_key_search || self.settings.win_key_opens_search {
             self.widgets.input.release = None;
             self.toggle_search()
         } else {
@@ -3515,6 +3556,9 @@ impl Dock {
         self.close_preview();
         let flyout = self.widgets.close();
         self.widgets.input.active = None;
+        if let Some(list) = self.pending.take() {
+            self.set_apps(list);
+        }
         self.menu.take().is_some() || had || flyout || tray
     }
 
@@ -3630,11 +3674,8 @@ impl Dock {
         }
     }
 
-    /// Anchor a context menu cleanly outside the dock pill on horizontal bars so it never covers taskbar icons.
+    /// Anchor a context menu cleanly outside the dock pill (and folded side columns) so it never covers icons.
     fn menu_anchor(&self, at: (f32, f32)) -> (f32, f32) {
-        if self.side() {
-            return at;
-        }
         let pill = self.pill();
         let y = if self.top() { at.1.max(pill[1] + pill[3] + 4.0) } else { at.1.min(pill[1] - 4.0) };
         (at.0, y)

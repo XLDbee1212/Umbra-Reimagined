@@ -90,25 +90,67 @@ fn pick<'a>(hits: &'a [serde_json::Value], album: &str, duration_s: i64) -> Opti
         .map(|(_, lrc)| lrc)
 }
 
-/// `[mm:ss.xx] text` lines (several stamps on one line allowed), sorted by time; metadata tags (`[ar:…]`) skipped.
+/// `[mm:ss.xx] text` lines (several stamps on one line allowed), sorted by time; supports `[offset:±ms]`
+/// and strips UTF-8 BOM + inline enhanced-LRC word tags (`<mm:ss.xx>`); other metadata tags (`[ar:…]`) skipped.
 pub fn parse_lrc(src: &str) -> Vec<Line> {
-    let mut out = Vec::new();
-    for raw in src.lines() {
+    let mut raw_lines: Vec<(i64, String)> = Vec::new();
+    let mut offset_ms: i64 = 0;
+    for raw in src.trim_start_matches('\u{FEFF}').lines() {
         let mut rest = raw.trim();
         let mut stamps = Vec::new();
         while let Some(body) = rest.strip_prefix('[') {
             let Some(end) = body.find(']') else { break };
-            match stamp(&body[..end]) {
-                Some(ms) => stamps.push(ms),
-                None => break,
+            let tag = &body[..end];
+            if let Some(ms) = stamp(tag) {
+                stamps.push(ms);
+            } else {
+                if let Some((k, v)) = tag.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("offset") {
+                        if let Ok(o) = v.trim().parse::<i64>() {
+                            offset_ms = o;
+                        }
+                    }
+                }
+                break;
             }
             rest = &body[end + 1..];
         }
-        let text = rest.trim().to_string();
-        out.extend(stamps.into_iter().map(|ms| (ms, text.clone())));
+        if stamps.is_empty() {
+            continue;
+        }
+        let text = strip_inline_stamps(rest.trim());
+        raw_lines.extend(stamps.into_iter().map(|ms| (ms, text.clone())));
     }
-    out.sort_by_key(|l| l.0);
-    out
+    if offset_ms != 0 {
+        for (ms, _) in &mut raw_lines {
+            *ms = (*ms - offset_ms).max(0);
+        }
+    }
+    raw_lines.sort_by_key(|l| l.0);
+    raw_lines
+}
+
+/// Strip enhanced-LRC inline word timestamps (`<00:12.34>`) while preserving literal `<...>` text.
+fn strip_inline_stamps(s: &str) -> String {
+    if !s.contains('<') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('>') {
+            if stamp(&after[..close]).is_some() {
+                rest = &after[close + 1..];
+                continue;
+            }
+        }
+        out.push('<');
+        rest = after;
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn stamp(s: &str) -> Option<i64> {
@@ -159,6 +201,13 @@ mod tests {
     fn lrc_lines_are_timed_sorted_and_tags_skipped() {
         let lines = parse_lrc("[ar:Someone]\n[00:12.50] Second\n[00:01.00][01:00.00] Twice\n[00:05.20]\nno stamp");
         assert_eq!(lines, vec![(1000, "Twice".into()), (5200, String::new()), (12500, "Second".into()), (60000, "Twice".into())]);
+    }
+
+    #[test]
+    fn lrc_handles_bom_offset_and_inline_word_stamps() {
+        let src = "\u{FEFF}[offset:500]\n[00:02.00]<00:02.00>Hello <00:02.40>world\n[00:00.20]Early";
+        let lines = parse_lrc(src);
+        assert_eq!(lines, vec![(0, "Early".into()), (1500, "Hello world".into())]);
     }
 
     #[test]

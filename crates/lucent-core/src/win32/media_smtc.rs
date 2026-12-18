@@ -96,6 +96,16 @@ impl Status {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaSessionInfo {
+    pub aumid: String,
+    pub title: String,
+    pub artist: String,
+    pub status: String,
+    pub active: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaState {
@@ -116,6 +126,9 @@ pub struct MediaState {
     pub position_ms: i64,
     pub position_at: i64,
     pub can_seek: bool,
+    /// All active SMTC sessions for the multi-session switcher (empty when 0–1 sessions).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<MediaSessionInfo>,
 }
 
 struct Request {
@@ -125,6 +138,8 @@ struct Request {
 
 enum Msg {
     Command(Request),
+    Seek(i64, Sender<Result<(), String>>),
+    Select(Option<String>),
     Wake,
     Timeline,
 }
@@ -141,6 +156,12 @@ pub fn send(command: MediaCommand) -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
     sender.send(Msg::Command(Request { command, reply: tx })).map_err(|e| e.to_string())?;
     rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "media command timed out".to_string())?
+}
+
+/// Pin a specific media session by its SMTC AUMID (or `None` to return to automatic selection).
+pub fn select_session(aumid: Option<String>) -> Result<(), String> {
+    let sender = SENDER.get().ok_or("media service not running")?.lock().clone();
+    sender.send(Msg::Select(aumid)).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -193,7 +214,7 @@ pub fn acknowledged(command: MediaCommand, before: &Observed, after: &Observed) 
         MediaCommand::TogglePlayPause => after.status != before.status,
         MediaCommand::Pause => after.status != Status::Playing,
         MediaCommand::Play => after.status == Status::Playing,
-        MediaCommand::Next | MediaCommand::Previous => after != before,
+        MediaCommand::Next | MediaCommand::Previous => after.track != before.track || after.status != before.status || after.position < before.position,
     }
 }
 
@@ -330,9 +351,18 @@ pub fn sessions(manager: &GlobalSystemMediaTransportControlsSessionManager) -> V
     sessions
 }
 
-fn choose_session(manager: &GlobalSystemMediaTransportControlsSessionManager) -> Option<(GlobalSystemMediaTransportControlsSession, String)> {
+fn choose_session(
+    manager: &GlobalSystemMediaTransportControlsSessionManager,
+    pinned: Option<&str>,
+) -> Option<(GlobalSystemMediaTransportControlsSession, String)> {
     let current = manager.GetCurrentSession().ok().map(|s| session_aumid(&s));
     let mut sessions = sessions(manager);
+    if let Some(pin) = pinned {
+        if let Some(idx) = sessions.iter().position(|s| session_aumid(s).eq_ignore_ascii_case(pin)) {
+            let aumid = session_aumid(&sessions[idx]);
+            return Some((sessions.swap_remove(idx), aumid));
+        }
+    }
     let several = sessions.len() > 1;
     let candidates: Vec<Candidate> = sessions
         .iter()
@@ -347,6 +377,28 @@ fn choose_session(manager: &GlobalSystemMediaTransportControlsSessionManager) ->
     let index = pick_session(&candidates)?;
     let aumid = candidates[index].aumid.clone();
     Some((sessions.swap_remove(index), aumid))
+}
+
+fn list_sessions_info(manager: &GlobalSystemMediaTransportControlsSessionManager, active_aumid: &str) -> Vec<MediaSessionInfo> {
+    let all = sessions(manager);
+    if all.len() <= 1 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(all.len());
+    for s in all {
+        let aumid = session_aumid(&s);
+        if aumid.is_empty() || out.iter().any(|x: &MediaSessionInfo| x.aumid.eq_ignore_ascii_case(&aumid)) {
+            continue;
+        }
+        let (title, artist) = s
+            .TryGetMediaPropertiesAsync()
+            .and_then(|op| op.join())
+            .map(|p| (p.Title().map(|t| t.to_string()).unwrap_or_default(), p.Artist().map(|a| a.to_string()).unwrap_or_default()))
+            .unwrap_or_default();
+        let active = aumid.eq_ignore_ascii_case(active_aumid);
+        out.push(MediaSessionInfo { aumid, title, artist, status: session_status(&s).name().to_string(), active });
+    }
+    if out.len() <= 1 { Vec::new() } else { out }
 }
 
 fn read_thumbnail(session: &GlobalSystemMediaTransportControlsSession) -> Option<String> {
@@ -433,6 +485,7 @@ struct Poller {
     held: Option<HeldMetadata>,
     idle_polls: u32,
     windowed: Option<MediaState>,
+    pinned_aumid: Option<String>,
 }
 
 impl Poller {
@@ -484,14 +537,20 @@ impl Poller {
     }
 
     fn snapshot(&mut self, manager: &GlobalSystemMediaTransportControlsSessionManager) -> MediaState {
-        let Some((session, aumid)) = choose_session(manager) else {
+        let Some((session, aumid)) = choose_session(manager, self.pinned_aumid.as_deref()) else {
             self.cover = None;
+            self.pinned_aumid = None;
             return self.window_only_state();
         };
+        if self.pinned_aumid.as_deref().is_some_and(|p| !p.eq_ignore_ascii_case(&aumid)) {
+            // The previously pinned session closed; return cleanly to automatic selection.
+            self.pinned_aumid = None;
+        }
         self.idle_polls = 0;
         self.windowed = None;
 
-        let mut state = MediaState { available: true, is_liner: liner::is_liner_aumid(&aumid), source_app: aumid, ..Default::default() };
+        let sessions_info = list_sessions_info(manager, &aumid);
+        let mut state = MediaState { available: true, is_liner: liner::is_liner_aumid(&aumid), source_app: aumid, sessions: sessions_info, ..Default::default() };
         if let Ok(props) = session.TryGetMediaPropertiesAsync().and_then(|op| op.join()) {
             state.title = props.Title().map(|s| s.to_string()).unwrap_or_default();
             state.artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
@@ -554,13 +613,16 @@ fn unix_ms(universal_time: i64) -> i64 {
     (universal_time - 116_444_736_000_000_000) / 10_000
 }
 
-/// Seek bar click: move the presented session to `position_ms`.
+/// Seek bar click: move the presented session to `position_ms` on the `lucent-media` MTA worker.
 pub fn seek(position_ms: i64) -> Result<(), String> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-    let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|op| op.join()).map_err(|e| e.to_string())?;
-    let (session, _) = choose_session(&manager).ok_or("nothing is playing")?;
+    let sender = SENDER.get().ok_or("media service not running")?.lock().clone();
+    let (tx, rx) = mpsc::channel();
+    sender.send(Msg::Seek(position_ms, tx)).map_err(|e| e.to_string())?;
+    rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "media seek timed out".to_string())?
+}
+
+fn execute_seek(manager: &GlobalSystemMediaTransportControlsSessionManager, pinned: Option<&str>, position_ms: i64) -> Result<(), String> {
+    let (session, _) = choose_session(manager, pinned).ok_or("nothing is playing")?;
     let start = session.GetTimelineProperties().and_then(|t| t.StartTime()).map(|t| t.Duration).unwrap_or(0);
     let accepted = session
         .TryChangePlaybackPositionAsync(start + position_ms.max(0) * 10_000)
@@ -582,8 +644,8 @@ pub fn try_transport(session: &GlobalSystemMediaTransportControlsSession, comman
     .unwrap_or(false)
 }
 
-fn execute(manager: &GlobalSystemMediaTransportControlsSessionManager, command: MediaCommand) -> Result<(), String> {
-    let Some((session, aumid)) = choose_session(manager) else {
+fn execute(manager: &GlobalSystemMediaTransportControlsSessionManager, pinned: Option<&str>, command: MediaCommand) -> Result<(), String> {
+    let Some((session, aumid)) = choose_session(manager, pinned) else {
         // No session: a running Liner still answers hardware media keys.
         if liner::windows().is_empty() {
             return Err("nothing is playing".into());
@@ -766,13 +828,29 @@ fn run(app: Sink, rx: Receiver<Msg>, wake: WakeSink) {
             let mut handle = |msg: Msg| match msg {
                 Msg::Command(request) => {
                     let result = match &manager {
-                        Some(m) => execute(m, request.command),
+                        Some(m) => execute(m, poller.pinned_aumid.as_deref(), request.command),
                         None => Err("media service unavailable".into()),
                     };
                     if result.is_ok() {
                         quick_recheck = true;
                     }
                     let _ = request.reply.send(result);
+                }
+                Msg::Seek(ms, reply) => {
+                    let result = match &manager {
+                        Some(m) => execute_seek(m, poller.pinned_aumid.as_deref(), ms),
+                        None => Err("media service unavailable".into()),
+                    };
+                    if result.is_ok() {
+                        quick_recheck = true;
+                    }
+                    let _ = reply.send(result);
+                }
+                Msg::Select(aumid) => {
+                    poller.pinned_aumid = aumid.filter(|s| !s.trim().is_empty());
+                    poller.cover = None;
+                    controls_changed = true;
+                    quick_recheck = true;
                 }
                 Msg::Wake => controls_changed = true,
                 Msg::Timeline => {}
@@ -972,6 +1050,8 @@ mod tests {
         assert!(acknowledged(MediaCommand::Next, &playing, &obs(Status::Playing, "c|d", 10)));
         assert!(acknowledged(MediaCommand::Previous, &playing, &obs(Status::Playing, "a|b", 0)));
         assert!(!acknowledged(MediaCommand::Next, &playing, &playing));
+        // Normal forward playback progress must NOT false-positive a Next/Previous ACK.
+        assert!(!acknowledged(MediaCommand::Next, &playing, &obs(Status::Playing, "a|b", 12)));
     }
 
     #[test]

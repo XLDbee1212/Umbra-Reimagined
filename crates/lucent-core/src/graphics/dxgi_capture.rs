@@ -384,6 +384,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
         if std::mem::replace(&mut was_snap, snap) != snap || !active {
             snapped = None;
             capture = None;
+            backdrop = None;
             slot.force.store(true, Ordering::SeqCst);
         }
         if let Some(read) = snapped {
@@ -442,6 +443,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
             }
             continue;
         }
+        backdrop = None;
         let (cx, cy) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
         if capture.as_ref().is_none_or(|c| !contains_point(&c.desktop, cx, cy)) {
             match Capture::create(&rect) {
@@ -684,7 +686,7 @@ struct RefreshRateCache {
 
 impl RefreshRateCache {
     fn new() -> Self {
-        Self { pt: (i32::MIN, i32::MIN), hz: DEFAULT_HZ, at: Instant::now() - Duration::from_secs(10) }
+        Self { pt: (i32::MIN, i32::MIN), hz: DEFAULT_HZ, at: Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now) }
     }
 
     fn get(&mut self, rect: &RECT) -> u64 {
@@ -754,9 +756,31 @@ enum WgcPoll {
     Recreate,
 }
 
+enum WgcErr {
+    Unsupported,
+    Transient,
+}
+
 enum BackdropWait {
     WgcEvent,
-    Pace,
+    /// CPU `PrintWindow` fallback / overlapping-window path (`changed`: true -> ≤30 Hz, false -> 100 ms idle).
+    CpuPace(bool),
+}
+
+fn init_winrt_once() {
+    use std::cell::Cell;
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+    thread_local! {
+        static INIT: Cell<bool> = const { Cell::new(false) };
+    }
+    INIT.with(|done| {
+        if !done.get() {
+            unsafe {
+                let _ = RoInitialize(RO_INIT_MULTITHREADED);
+            }
+            done.set(true);
+        }
+    });
 }
 
 /// GPU-accelerated Windows.Graphics.Capture session targeting the top-level wallpaper host
@@ -767,9 +791,10 @@ struct WgcWallpaper {
     hwnd: HWND,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    _winrt_device: windows::Graphics::DirectX::Direct3D11::IDirect3DDevice,
+    winrt_device: windows::Graphics::DirectX::Direct3D11::IDirect3DDevice,
     _item: windows::Graphics::Capture::GraphicsCaptureItem,
     pool: windows::Graphics::Capture::Direct3D11CaptureFramePool,
+    pool_size: (i32, i32),
     session: windows::Graphics::Capture::GraphicsCaptureSession,
     signal: Arc<(Mutex<bool>, Condvar)>,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
@@ -786,7 +811,7 @@ impl Drop for WgcWallpaper {
 }
 
 impl WgcWallpaper {
-    fn create(hwnd: HWND) -> Result<Self, String> {
+    fn create(hwnd: HWND) -> Result<Self, WgcErr> {
         use windows::Foundation::{TimeSpan, TypedEventHandler};
         use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
         use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -795,11 +820,8 @@ impl WgcWallpaper {
         use windows::Win32::Graphics::Dxgi::IDXGIDevice;
         use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
         use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-        use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 
-        unsafe {
-            let _ = RoInitialize(RO_INIT_MULTITHREADED);
-        }
+        init_winrt_once();
         let mut device = None;
         let mut context = None;
         unsafe {
@@ -815,24 +837,23 @@ impl WgcWallpaper {
                 Some(&mut context),
             )
         }
-        .map_err(|e| format!("WGC D3D11CreateDevice: {e}"))?;
-        let device = device.ok_or("WGC missing D3D11 device")?;
-        let context = context.ok_or("WGC missing D3D11 context")?;
-        let dxgi: IDXGIDevice = device.cast().map_err(|e| format!("WGC IDXGIDevice: {e}"))?;
-        let insp = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }.map_err(|e| format!("CreateDirect3D11DeviceFromDXGIDevice: {e}"))?;
-        let winrt_device: IDirect3DDevice = insp.cast().map_err(|e| format!("IDirect3DDevice cast: {e}"))?;
+        .map_err(|_| WgcErr::Transient)?;
+        let device = device.ok_or(WgcErr::Transient)?;
+        let context = context.ok_or(WgcErr::Transient)?;
+        let dxgi: IDXGIDevice = device.cast().map_err(|_| WgcErr::Transient)?;
+        let insp = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }.map_err(|_| WgcErr::Transient)?;
+        let winrt_device: IDirect3DDevice = insp.cast().map_err(|_| WgcErr::Transient)?;
 
-        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(|e| format!("IGraphicsCaptureItemInterop: {e}"))?;
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }.map_err(|e| format!("CreateForWindow: {e}"))?;
-        let size = item.Size().map_err(|e| format!("item.Size: {e}"))?;
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(|_| WgcErr::Unsupported)?;
+        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }.map_err(|_| WgcErr::Transient)?;
+        let size = item.Size().map_err(|_| WgcErr::Transient)?;
         if size.Width < 64 || size.Height < 64 {
-            return Err("WGC wallpaper item too small".into());
+            return Err(WgcErr::Transient);
         }
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)
-            .map_err(|e| format!("CreateFreeThreaded: {e}"))?;
-        let session: GraphicsCaptureSession = pool.CreateCaptureSession(&item).map_err(|e| format!("CreateCaptureSession: {e}"))?;
-        // Require borderless capture (Windows 10 21H1+ / 11); otherwise let the caller fall back to PrintWindow.
-        session.SetIsBorderRequired(false).map_err(|e| format!("SetIsBorderRequired: {e}"))?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size).map_err(|_| WgcErr::Transient)?;
+        let session: GraphicsCaptureSession = pool.CreateCaptureSession(&item).map_err(|_| WgcErr::Transient)?;
+        // Require borderless capture (Windows 10 21H1+ / 11); otherwise permanently fall back to PrintWindow.
+        session.SetIsBorderRequired(false).map_err(|_| WgcErr::Unsupported)?;
         let _ = session.SetIsCursorCaptureEnabled(false);
         let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
 
@@ -843,16 +864,17 @@ impl WgcWallpaper {
             sig.1.notify_all();
             Ok(())
         }))
-        .map_err(|e| format!("FrameArrived: {e}"))?;
-        session.StartCapture().map_err(|e| format!("StartCapture: {e}"))?;
+        .map_err(|_| WgcErr::Transient)?;
+        session.StartCapture().map_err(|_| WgcErr::Transient)?;
 
         Ok(Self {
             hwnd,
             device,
             context,
-            _winrt_device: winrt_device,
+            winrt_device,
             _item: item,
             pool,
+            pool_size: (size.Width, size.Height),
             session,
             signal,
             staging: None,
@@ -867,6 +889,13 @@ impl WgcWallpaper {
         if !*ready {
             self.signal.1.wait_for(&mut ready, timeout);
         }
+    }
+
+    fn seed_cache(&mut self, cap: RECT, w: u32, h: u32, bgra: &[u8]) {
+        self.last_cap = Some(cap);
+        self.last_size = (w, h);
+        self.last_bgra.resize(bgra.len(), 0);
+        self.last_bgra.copy_from_slice(bgra);
     }
 
     fn ensure_staging(&mut self, w: u32, h: u32) -> Result<&ID3D11Texture2D, String> {
@@ -892,6 +921,7 @@ impl WgcWallpaper {
 
     fn poll_into(&mut self, wr: &RECT, cap: &RECT, cap_w: u32, cap_h: u32, out: &mut [u8]) -> WgcPoll {
         use windows::Graphics::Capture::Direct3D11CaptureFrame;
+        use windows::Graphics::DirectX::DirectXPixelFormat;
         use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 
         *self.signal.0.lock() = false;
@@ -902,24 +932,34 @@ impl WgcWallpaper {
             }
         }
         let Some(frame) = latest else {
-            return if self.last_cap == Some(*cap) && self.last_size == (cap_w, cap_h) && self.last_bgra.len() == out.len() {
-                out.copy_from_slice(&self.last_bgra);
-                WgcPoll::Cached
-            } else {
-                WgcPoll::NeedsInitial
-            };
+            if let Some(prev_cap) = self.last_cap {
+                if prev_cap == *cap && self.last_size == (cap_w, cap_h) && self.last_bgra.len() == out.len() {
+                    out.copy_from_slice(&self.last_bgra);
+                    return WgcPoll::Cached;
+                }
+                // Static wallpaper + smaller/shifted pill inside cached region: sub-crop without PrintWindow fallback.
+                if covers_rect(&prev_cap, cap)
+                    && blit_window_crop(&self.last_bgra, self.last_size.0, self.last_size.1, &prev_cap, &prev_cap, out, cap, cap_w, cap_h, false)
+                {
+                    return WgcPoll::Cached;
+                }
+            }
+            return WgcPoll::NeedsInitial;
         };
 
         let result = (|| -> WgcPoll {
+            if let Ok(cs) = frame.ContentSize() {
+                if cs.Width >= 64 && cs.Height >= 64 && (cs.Width, cs.Height) != self.pool_size {
+                    if self.pool.Recreate(&self.winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, cs).is_ok() {
+                        self.pool_size = (cs.Width, cs.Height);
+                    }
+                }
+            }
             let Ok(surface) = frame.Surface() else { return WgcPoll::Recreate };
             let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() else { return WgcPoll::Recreate };
             let Ok(tex) = (unsafe { access.GetInterface::<ID3D11Texture2D>() }) else { return WgcPoll::Recreate };
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { tex.GetDesc(&mut desc) };
-            let (win_w, win_h) = ((wr.right - wr.left).max(0) as u32, (wr.bottom - wr.top).max(0) as u32);
-            if desc.Width != win_w || desc.Height != win_h {
-                return WgcPoll::Recreate;
-            }
             let Some(inter) = intersect_rect(cap, wr) else {
                 return WgcPoll::NeedsInitial;
             };
@@ -979,10 +1019,15 @@ impl WgcWallpaper {
 struct BackdropGrabber {
     /// GPU WGC wallpaper capture session (primary path at monitor Hz).
     wgc: Option<WgcWallpaper>,
-    /// Avoid retrying WGC in a loop on HWNDs where borderless WGC isn't supported.
-    wgc_failed: Option<HWND>,
-    /// Grows lazily to the largest window captured so PrintWindow does zero per-frame GDI allocations.
+    /// Permanent unsupported flag (e.g. Win10 < 20348 where borderless WGC is unavailable).
+    wgc_unsupported: bool,
+    /// Transient WGC failure backoff (sleep/wake/TDR/size mismatch), avoiding create/destroy storms.
+    wgc_failures: u32,
+    wgc_retry_at: Option<Instant>,
+    /// Grows lazily to the largest window captured so PrintWindow does zero per-frame GDI allocations;
+    /// released once unused for 5 s while WGC handles everything.
     scratch: Option<ScratchDib>,
+    scratch_used_at: Instant,
     /// Reused BGRA output buffer for the dock's `cap` rect (`cap_w * cap_h * 4`).
     out: Vec<u8>,
     /// Cached wallpaper host (`WorkerW` or `Progman`) and when we last verified it.
@@ -994,41 +1039,60 @@ const MAX_OVERLAPPING_WINDOWS: usize = 8;
 
 impl BackdropGrabber {
     fn new() -> Self {
-        Self { wgc: None, wgc_failed: None, scratch: None, out: Vec::new(), wallpaper: None }
+        Self {
+            wgc: None,
+            wgc_unsupported: false,
+            wgc_failures: 0,
+            wgc_retry_at: None,
+            scratch: None,
+            scratch_used_at: Instant::now(),
+            out: Vec::new(),
+            wallpaper: None,
+        }
     }
 
-    fn capture_wallpaper_wgc(&mut self, wgc_hwnd: HWND, wr: &RECT, cap: &RECT, cap_w: u32, cap_h: u32) -> bool {
-        if self.wgc_failed == Some(wgc_hwnd) {
-            return false;
+    fn capture_wallpaper_wgc(&mut self, wgc_hwnd: HWND, wr: &RECT, cap: &RECT, cap_w: u32, cap_h: u32) -> WgcPoll {
+        if self.wgc_unsupported {
+            return WgcPoll::Recreate;
         }
-        let mut created = false;
         if self.wgc.as_ref().is_none_or(|w| w.hwnd != wgc_hwnd) {
+            if self.wgc_retry_at.is_some_and(|at| Instant::now() < at) {
+                return WgcPoll::Recreate;
+            }
             self.wgc = None;
             match WgcWallpaper::create(wgc_hwnd) {
                 Ok(w) => {
+                    w.wait_frame(Duration::from_millis(60));
                     self.wgc = Some(w);
-                    created = true;
+                    self.wgc_retry_at = None;
                 }
-                Err(_) => {
-                    self.wgc_failed = Some(wgc_hwnd);
-                    return false;
+                Err(WgcErr::Unsupported) => {
+                    self.wgc_unsupported = true;
+                    return WgcPoll::Recreate;
                 }
-            }
-        }
-        if created {
-            if let Some(w) = &self.wgc {
-                w.wait_frame(Duration::from_millis(60));
+                Err(WgcErr::Transient) => {
+                    self.wgc_failures = self.wgc_failures.saturating_add(1);
+                    self.wgc_retry_at = Some(Instant::now() + backoff(self.wgc_failures));
+                    return WgcPoll::Recreate;
+                }
             }
         }
         let poll = self.wgc.as_mut().expect("wgc").poll_into(wr, cap, cap_w, cap_h, &mut self.out);
         match poll {
-            WgcPoll::Fresh | WgcPoll::Cached => true,
-            WgcPoll::NeedsInitial => false,
+            WgcPoll::Fresh | WgcPoll::Cached => {
+                self.wgc_failures = 0;
+                if self.scratch.is_some() && self.scratch_used_at.elapsed() >= Duration::from_secs(5) {
+                    self.scratch = None;
+                }
+            }
+            WgcPoll::NeedsInitial => {}
             WgcPoll::Recreate => {
                 self.wgc = None;
-                false
+                self.wgc_failures = self.wgc_failures.saturating_add(1);
+                self.wgc_retry_at = Some(Instant::now() + backoff(self.wgc_failures));
             }
         }
+        poll
     }
 
     fn ensure_scratch(&mut self, need_w: u32, need_h: u32) -> Result<&ScratchDib, String> {
@@ -1036,10 +1100,12 @@ impl BackdropGrabber {
         if cur.0 < need_w || cur.1 < need_h {
             self.scratch = Some(ScratchDib::new(cur.0.max(need_w), cur.1.max(need_h))?);
         }
+        self.scratch_used_at = Instant::now();
         Ok(self.scratch.as_ref().expect("scratch dib"))
     }
 
-    fn capture_into_out(&mut self, hwnd: HWND, wr: &RECT, vis: &RECT, cap: &RECT, cap_w: u32, cap_h: u32) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn capture_into_out(&mut self, hwnd: HWND, wr: &RECT, vis: &RECT, cap: &RECT, cap_w: u32, cap_h: u32, alpha_blend: bool) -> bool {
         use windows::Win32::Graphics::Gdi::GdiFlush;
         use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
         const PW_RENDERFULLCONTENT: u32 = 2;
@@ -1057,6 +1123,18 @@ impl BackdropGrabber {
         let Ok(scratch) = self.ensure_scratch(win_w as u32, win_h as u32) else {
             return false;
         };
+        if alpha_blend {
+            // Clear the window's destination subrect in the reused scratch DIB so transparent pixels
+            // in layered/rounded windows cannot bleed stale pixels from a previous window.
+            let (sw, bits) = (scratch.w as usize, scratch.bits as *mut u8);
+            let row_bytes = (win_w as usize) * 4;
+            let stride = sw * 4;
+            unsafe {
+                for row in 0..win_h as usize {
+                    std::ptr::write_bytes(bits.add(row * stride), 0, row_bytes);
+                }
+            }
+        }
         let ok = unsafe { PrintWindow(hwnd, scratch.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() };
         if !ok {
             return false;
@@ -1067,7 +1145,7 @@ impl BackdropGrabber {
         let (sw, sh, bits) = (scratch.w, scratch.h, scratch.bits);
         let src_len = (sw as usize).saturating_mul(sh as usize).saturating_mul(4);
         let src = unsafe { std::slice::from_raw_parts(bits, src_len) };
-        blit_window_crop(src, sw, sh, wr, vis, &mut self.out, cap, cap_w, cap_h)
+        blit_window_crop(src, sw, sh, wr, vis, &mut self.out, cap, cap_w, cap_h, alpha_blend)
     }
 
     fn resolve_wallpaper(&mut self, cx: i32, cy: i32) -> Option<(HWND, RECT)> {
@@ -1102,8 +1180,9 @@ fn covers_rect(outer: &RECT, inner: &RECT) -> bool {
 
 /// Copy the visible overlap (`cap ∩ vis ∩ wr`) from a full-window BGRA `PrintWindow` buffer (`src`, stride `src_w * 4`,
 /// top-left anchored at `(wr.left, wr.top)`) into `dst` (covering `cap`, stride `dst_w * 4`).
+/// When `alpha_blend` is true (layered windows), transparent pixels are skipped and partial alpha is blended over `dst`.
 #[allow(clippy::too_many_arguments)]
-fn blit_window_crop(src: &[u8], src_w: u32, src_h: u32, wr: &RECT, vis: &RECT, dst: &mut [u8], cap: &RECT, dst_w: u32, dst_h: u32) -> bool {
+fn blit_window_crop(src: &[u8], src_w: u32, src_h: u32, wr: &RECT, vis: &RECT, dst: &mut [u8], cap: &RECT, dst_w: u32, dst_h: u32, alpha_blend: bool) -> bool {
     let Some(vis_in_wr) = intersect_rect(vis, wr) else {
         return false;
     };
@@ -1128,7 +1207,25 @@ fn blit_window_crop(src: &[u8], src_w: u32, src_h: u32, wr: &RECT, vis: &RECT, d
     for row in 0..copy_h {
         let s0 = (src_y + row) * src_stride + src_x * 4;
         let d0 = (dst_y + row) * dst_stride + dst_x * 4;
-        dst[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
+        if !alpha_blend {
+            dst[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
+        } else {
+            let srow = &src[s0..s0 + row_bytes];
+            let drow = &mut dst[d0..d0 + row_bytes];
+            for px in 0..copy_w {
+                let i = px * 4;
+                let a = srow[i + 3] as u32;
+                if a == 255 {
+                    drow[i..i + 4].copy_from_slice(&srow[i..i + 4]);
+                } else if a > 0 {
+                    let inv = 255 - a;
+                    drow[i] = ((srow[i] as u32 * a + drow[i] as u32 * inv) / 255) as u8;
+                    drow[i + 1] = ((srow[i + 1] as u32 * a + drow[i + 1] as u32 * inv) / 255) as u8;
+                    drow[i + 2] = ((srow[i + 2] as u32 * a + drow[i + 2] as u32 * inv) / 255) as u8;
+                    drow[i + 3] = 255;
+                }
+            }
+        }
     }
     true
 }
@@ -1197,10 +1294,10 @@ fn find_wallpaper_hwnd(cx: i32, cy: i32) -> Option<(HWND, RECT)> {
 }
 
 /// Top-level app windows genuinely overlapping `core_band` (bottom-to-top paint order), returning
-/// `(hwnd, window_rect, visible_bounds)` plus whether an opaque window completely covers `cap`.
+/// `(hwnd, window_rect, visible_bounds, layered)` plus whether an opaque window completely covers `cap`.
 /// Excludes our own process, desktop wallpaper hosts, taskbar proxies, minimized/cloaked windows,
 /// tool windows, and click-through transparent overlays.
-fn collect_overlapping_windows(core_band: &RECT, cap: &RECT, own_pid: u32) -> (Vec<(HWND, RECT, RECT)>, bool) {
+fn collect_overlapping_windows(core_band: &RECT, cap: &RECT, own_pid: u32) -> (Vec<(HWND, RECT, RECT, bool)>, bool) {
     use windows::Win32::Foundation::LPARAM;
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -1212,7 +1309,7 @@ fn collect_overlapping_windows(core_band: &RECT, cap: &RECT, own_pid: u32) -> (V
         band: RECT,
         cap: RECT,
         own_pid: u32,
-        out: Vec<(HWND, RECT, RECT)>,
+        out: Vec<(HWND, RECT, RECT, bool)>,
         fully_covered: bool,
     }
 
@@ -1253,8 +1350,9 @@ fn collect_overlapping_windows(core_band: &RECT, cap: &RECT, own_pid: u32) -> (V
         }
         let mut wr = RECT::default();
         if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok() {
-            ctx.out.push((hwnd, wr, vis));
-            if (ex & WS_EX_LAYERED.0) == 0 && covers_rect(&vis, &ctx.cap) {
+            let layered = (ex & WS_EX_LAYERED.0) != 0;
+            ctx.out.push((hwnd, wr, vis, layered));
+            if !layered && covers_rect(&vis, &ctx.cap) {
                 ctx.fully_covered = true;
                 return BOOL(0);
             }
@@ -1312,7 +1410,7 @@ fn grab_backdrop_once(slot: &mut Option<BackdropGrabber>, pill: &RECT, target: &
     };
     let (w, h) = ((cap.right - cap.left).max(0) as u32, (cap.bottom - cap.top).max(0) as u32);
     if w < 4 || h < 4 {
-        return Ok((None, BackdropWait::Pace));
+        return Ok((None, BackdropWait::CpuPace(false)));
     }
     let grabber = slot.get_or_insert_with(BackdropGrabber::new);
     let byte_len = w as usize * h as usize * 4;
@@ -1325,41 +1423,51 @@ fn grab_backdrop_once(slot: &mut Option<BackdropGrabber>, pill: &RECT, target: &
     let (cx, cy) = ((cap.left + cap.right) / 2, (cap.top + cap.bottom) / 2);
     let mut drew = false;
     let mut used_wgc = false;
-    if !fully_covered {
-        if let Some((wp_hwnd, wr)) = grabber.resolve_wallpaper(cx, cy) {
+    let capture_wallpaper = |g: &mut BackdropGrabber| -> (bool, bool) {
+        if let Some((wp_hwnd, wr)) = g.resolve_wallpaper(cx, cy) {
             let (wgc_hwnd, wgc_wr) = top_level_wallpaper_hwnd(wp_hwnd, wr);
-            if grabber.capture_wallpaper_wgc(wgc_hwnd, &wgc_wr, &cap, w, h) {
-                drew = true;
-                used_wgc = true;
-            } else {
-                drew |= grabber.capture_into_out(wp_hwnd, &wr, &wr, &cap, w, h);
+            match g.capture_wallpaper_wgc(wgc_hwnd, &wgc_wr, &cap, w, h) {
+                WgcPoll::Fresh | WgcPoll::Cached => (true, true),
+                WgcPoll::NeedsInitial => {
+                    // Static wallpaper + resized dock: fill once via PrintWindow and seed WGC's cache so the next tick returns to 0% CPU event wait.
+                    if g.capture_into_out(wp_hwnd, &wr, &wr, &cap, w, h, false) {
+                        if let Some(wgc) = g.wgc.as_mut() {
+                            wgc.seed_cache(cap, w, h, &g.out);
+                        }
+                        (true, true)
+                    } else {
+                        (false, false)
+                    }
+                }
+                WgcPoll::Recreate => (g.capture_into_out(wp_hwnd, &wr, &wr, &cap, w, h, false), false),
             }
+        } else {
+            (false, false)
         }
+    };
+    if !fully_covered {
+        let (d, wgc) = capture_wallpaper(grabber);
+        drew |= d;
+        used_wgc |= wgc;
     }
-    for (hwnd, wr, vis) in overlapping {
-        drew |= grabber.capture_into_out(hwnd, &wr, &vis, &cap, w, h);
+    for (hwnd, wr, vis, layered) in overlapping {
+        drew |= grabber.capture_into_out(hwnd, &wr, &vis, &cap, w, h, layered);
     }
     // If an opaque overlapping window failed PrintWindow, fall back to the live wallpaper so glass never goes blank.
     if !drew && fully_covered {
-        if let Some((wp_hwnd, wr)) = grabber.resolve_wallpaper(cx, cy) {
-            let (wgc_hwnd, wgc_wr) = top_level_wallpaper_hwnd(wp_hwnd, wr);
-            if grabber.capture_wallpaper_wgc(wgc_hwnd, &wgc_wr, &cap, w, h) {
-                drew = true;
-                used_wgc = true;
-            } else {
-                drew |= grabber.capture_into_out(wp_hwnd, &wr, &wr, &cap, w, h);
-            }
-        }
+        let (d, wgc) = capture_wallpaper(grabber);
+        drew |= d;
+        used_wgc |= wgc;
     }
-    let wait = if used_wgc && !has_overlap { BackdropWait::WgcEvent } else { BackdropWait::Pace };
+    let wgc_only = used_wgc && !has_overlap;
     if !drew {
-        return Ok((None, wait));
+        return Ok((None, if wgc_only { BackdropWait::WgcEvent } else { BackdropWait::CpuPace(false) }));
     }
     let inner = inner_rect(&cap, pill);
     let origin = [cap.left, cap.top];
     let mut frame = target.lock();
     if frame.seq != 0 && frame.width == w && frame.height == h && frame.inner == inner && frame.origin == origin && frame.bgra.as_slice() == grabber.out.as_slice() {
-        return Ok((None, wait));
+        return Ok((None, if wgc_only { BackdropWait::WgcEvent } else { BackdropWait::CpuPace(false) }));
     }
     frame.bgra.resize(byte_len, 0);
     frame.bgra.copy_from_slice(&grabber.out);
@@ -1368,7 +1476,7 @@ fn grab_backdrop_once(slot: &mut Option<BackdropGrabber>, pill: &RECT, target: &
     frame.inner = inner;
     frame.origin = origin;
     frame.seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    Ok((Some(frame.seq), wait))
+    Ok((Some(frame.seq), if wgc_only { BackdropWait::WgcEvent } else { BackdropWait::CpuPace(true) }))
 }
 
 fn wait_backdrop(slot: &Option<BackdropGrabber>, wait: BackdropWait, started: Instant, hz: u64, eco: bool) {
@@ -1382,7 +1490,21 @@ fn wait_backdrop(slot: &Option<BackdropGrabber>, wait: BackdropWait, started: In
             }
             pace_frame(started, hz, false);
         }
-        _ => pace_frame(started, hz, eco),
+        BackdropWait::WgcEvent => pace_frame(started, hz, true),
+        BackdropWait::CpuPace(changed) => {
+            // Cap CPU PrintWindow fallback / overlapping-window passes so high-Hz monitors never hammer DWM:
+            // ≤30 fps while content is actively changing, backing off to 100 ms when static.
+            let budget = if eco {
+                frame_budget_for(hz, true)
+            } else if changed {
+                Duration::from_millis(33)
+            } else {
+                Duration::from_millis(100)
+            };
+            if let Some(rest) = budget.checked_sub(started.elapsed()) {
+                std::thread::sleep(rest);
+            }
+        }
     }
 }
 
@@ -2009,10 +2131,11 @@ pub fn start(sink: Sink) {
             let mut backdrop: Option<BackdropGrabber> = None;
             let mut hz_cache = RefreshRateCache::new();
             let own_pid = std::process::id();
-            let mut last_panel = Instant::now() - PANEL_MIN_INTERVAL;
+            let mut last_panel = Instant::now().checked_sub(PANEL_MIN_INTERVAL).unwrap_or_else(Instant::now);
             let mut failures = 0u32;
             loop {
                 let (dock, panel) = targets();
+                let raw_targets = (dock, panel);
                 let Some(anchor) = dock.or(panel) else {
                     // Fully paused: release the duplication + device and park until woken.
                     capture = None;
@@ -2031,7 +2154,7 @@ pub fn start(sink: Sink) {
                     // and any overlapping non-reserved windows directly into `LATEST` while staying `WDA_NONE`.
                     let started = Instant::now();
                     let hz = hz_cache.get(&anchor);
-                    let mut wait = BackdropWait::Pace;
+                    let mut wait = BackdropWait::CpuPace(false);
                     if let Some(rect) = dock {
                         match grab_backdrop_once(&mut backdrop, &rect, &LATEST, own_pid, hz) {
                             Ok((seq, w)) => {
@@ -2054,6 +2177,7 @@ pub fn start(sink: Sink) {
                     backdrop = None;
                 }
                 let dock = if snap { None } else { dock };
+                let Some(anchor) = dock.or(panel) else { continue };
 
                 // (Re)create when missing or when the dock (or, without it, Settings) moved to another
                 // output. A Settings window on another output than the dock gets no frames: its page
@@ -2078,11 +2202,11 @@ pub fn start(sink: Sink) {
                             // A bar placed meanwhile is tried at once, not after the whole pause (up to 5 s of flat glass).
                             {
                                 let mut guard = WAKE.0.lock();
-                                if targets() == (dock, panel) {
+                                if targets() == raw_targets {
                                     WAKE.1.wait_for(&mut guard, backoff(failures).max(Duration::from_millis(1000)));
                                 }
                             }
-                            if targets() != (dock, panel) {
+                            if targets() != raw_targets {
                                 failures = 0;
                                 std::thread::sleep(Duration::from_millis(100));
                             }
@@ -2388,7 +2512,7 @@ mod tests {
         // Dock capture covers bottom strip (90, 62..106, 68) -> 16×6.
         let cap = RECT { left: 90, top: 62, right: 106, bottom: 68 };
         let mut dst = vec![0xEEu8; 16 * 6 * 4];
-        assert!(blit_window_crop(&src, sw, sh, &wr, &vis, &mut dst, &cap, 16, 6));
+        assert!(blit_window_crop(&src, sw, sh, &wr, &vis, &mut dst, &cap, 16, 6, false));
         // Inside overlap: screen (95, 62) -> dst (5, 0) must equal src (95-93=2, 62-57=5).
         let px = |x: usize, y: usize| -> [u8; 4] {
             let i = (y * 16 + x) * 4;
@@ -2399,6 +2523,16 @@ mod tests {
         // Shadow pixels outside vis (screen x=94 -> dst x=4; screen y=65 -> dst y=3) stay untouched.
         assert_eq!(px(4, 0), [0xEE; 4]);
         assert_eq!(px(5, 3), [0xEE; 4]);
+        // Alpha-blend mode skips transparent pixels (a=0) and blends partial alpha over dst.
+        src[(5 * sw as usize + 2) * 4..][..4].copy_from_slice(&[0, 0, 0, 0]);
+        src[(5 * sw as usize + 3) * 4..][..4].copy_from_slice(&[200, 100, 50, 128]);
+        let mut dst2 = vec![40u8; 16 * 6 * 4];
+        assert!(blit_window_crop(&src, sw, sh, &wr, &vis, &mut dst2, &cap, 16, 6, true));
+        let i0 = 5 * 4;
+        assert_eq!(&dst2[i0..i0 + 4], &[40, 40, 40, 40]); // a=0 skipped
+        let i1 = 6 * 4;
+        assert_eq!(dst2[i1 + 3], 255);
+        assert!((dst2[i1] as i32 - 120).abs() <= 2); // ~50% blend of 200 over 40
         assert!(covers_rect(&RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, &cap));
         assert!(!covers_rect(&vis, &cap));
     }

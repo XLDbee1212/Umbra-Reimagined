@@ -88,9 +88,74 @@ pub(crate) struct Media {
     badge_until: Option<Instant>,
     /// The track lyrics were last asked for (`lyrics_key`).
     asked: String,
+    /// Cached parsed synced lyrics for the active key so frames don't re-parse JSON 60x/s.
+    lyrics_cache: (String, usize, Vec<(i64, String)>),
+    /// Expanded synced-lyrics drawer in the media flyout.
+    show_lyrics_drawer: bool,
+    /// Last active lyric index scrolled into view in the flyout drawer.
+    last_lyric_idx: Option<usize>,
+    /// Current and outgoing cover thumbnails for smooth crossfade transitions.
+    cur_thumb: String,
+    prev_thumb: Option<(String, Instant)>,
 }
 
 impl Media {
+    fn cover_key_str(thumb: &str) -> String {
+        hash_key("cover", thumb)
+    }
+
+    fn sync_thumb(&mut self, thumb: &str) {
+        if thumb != self.cur_thumb {
+            if !self.cur_thumb.is_empty() && !thumb.is_empty() {
+                self.prev_thumb = Some((std::mem::take(&mut self.cur_thumb), Instant::now()));
+            }
+            self.cur_thumb = thumb.to_string();
+        }
+    }
+
+    /// Paint the album cover with a smooth 300 ms GPU crossfade when switching tracks.
+    fn paint_cover(&mut self, ui: &mut Ui, r: [f32; 4], radius: f32, thumb: &str, key_fn: fn(&str) -> String) -> bool {
+        self.sync_thumb(thumb);
+        if thumb.is_empty() {
+            return false;
+        }
+        let ok = ui.picture(&key_fn(thumb), thumb, r, true, radius);
+        if ok {
+            if let Some((prev, at)) = self.prev_thumb.clone() {
+                let t = at.elapsed().as_secs_f32() / 0.30;
+                if t < 1.0 && !crate::motion::reduced() {
+                    let fade = (1.0 - t).powi(2);
+                    ui.picture_alpha(&key_fn(&prev), &prev, r, true, radius, fade);
+                    ui.moving = true;
+                } else {
+                    self.prev_thumb = None;
+                }
+            }
+        }
+        ok
+    }
+
+    /// Ensure synced lyrics are requested for `m` and cached for zero-allocation reads per frame.
+    fn sync_lyrics(&mut self, ui: &mut Ui, m: &Value) -> bool {
+        let key = lyrics_key(text(m, "artist"), text(m, "title"));
+        if key != self.asked {
+            self.asked = key.clone();
+            self.last_lyric_idx = None;
+            let dur_ms = num(m, "durationMs").unwrap_or(0.0).round() as i64;
+            ui.act(Act::Lyrics(text(m, "artist").into(), text(m, "title").into(), text(m, "album").into(), dur_ms, text(m, "sourceApp").into()));
+        }
+        let ly = ui.cx.data.get("lyrics");
+        if ly.get("key").and_then(Value::as_str) != Some(key.as_str()) {
+            return false;
+        }
+        let raw_len = ly.get("lines").and_then(Value::as_array).map_or(0, Vec::len);
+        if self.lyrics_cache.0 != key || self.lyrics_cache.1 != raw_len {
+            let parsed: Vec<(i64, String)> = ly.get("lines").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default();
+            self.lyrics_cache = (key, raw_len, parsed);
+        }
+        !self.lyrics_cache.2.is_empty()
+    }
+
     fn position(&mut self, m: &Value) -> i64 {
         let now = now_ms();
         let reported = num(m, "positionAt").unwrap_or(0.0) as i64;
@@ -108,18 +173,20 @@ impl Media {
     }
 
     /// The seek bar along `r`: a click seeks there (never mirrored). `controls`: buttons a short tile draws over the
-    /// bar's hit area; a press on them is theirs alone. Returns the position it shows: the pointer's while it scrubs.
-    fn seek_bar(&mut self, ui: &mut Ui, r: [f32; 4], controls: [f32; 4], m: &Value) -> i64 {
+    /// bar's hit area; a press on them is theirs alone. Returns `(shown_position_ms, pointer_hit_seek)`.
+    fn seek_bar(&mut self, ui: &mut Ui, r: [f32; 4], controls: [f32; 4], m: &Value, preview_pill: bool) -> (i64, bool) {
         let dur = num(m, "durationMs").unwrap_or(0.0) as i64;
         let pos = self.position(m);
         let hit = [r[0], r[1] - 5.0, r[2], r[3] + 8.0];
+        let over_controls = crate::widgets::ui::inside(controls, ui.input.cursor);
+        let hover = ui.hovered(hit) && !over_controls;
         // Pressed on the bar, the pointer is the bar's: the card / dock never moves with it. Scrubs while held, seeks
         // on release.
         let id = ui.id(0x5ee6);
-        if ui.enabled && ui.input.press.is_some_and(|(x, y, b)| b == crate::dock::Button::Left && crate::widgets::ui::inside(hit, (x, y)) && !crate::widgets::ui::inside(controls, (x, y))) {
+        if ui.press_in(hit, crate::dock::Button::Left) && !ui.input.press.is_some_and(|(x, y, _)| crate::widgets::ui::inside(controls, (x, y))) {
             ui.input.active = Some(id);
         }
-        let scrub = (ui.input.active == Some(id)).then(|| ((ui.input.cursor.0 - r[0]) / r[2]).clamp(0.0, 1.0));
+        let scrub = (ui.input.active == Some(id)).then(|| ((ui.input.cursor.0 - r[0]) / r[2].max(1.0)).clamp(0.0, 1.0));
         if let Some(frac) = scrub {
             if ui.input.down {
                 ui.moving = true;
@@ -129,10 +196,48 @@ impl Media {
                 ui.act(Act::Seek(target));
             }
         }
+        let active = scrub.is_some() || hover;
         let frac = scrub.unwrap_or(if dur > 0 { pos as f32 / dur as f32 } else { 0.0 });
         let accent = ui.t().accent;
-        ui.progress_ltr(r, frac, accent);
-        scrub.map_or(pos, |f| (f as f64 * dur as f64) as i64)
+        let cy = r[1] + r[3] * 0.5;
+        let bar_h = if active { (r[3] + 1.5).min(5.0) } else { r[3] };
+        let bar_r = [r[0], cy - bar_h * 0.5, r[2], bar_h];
+        ui.progress_ltr(bar_r, frac, accent);
+        if active && dur > 0 {
+            let kx = bar_r[0] + bar_r[2] * frac.clamp(0.0, 1.0);
+            let k = (bar_h + 5.0).clamp(7.0, 11.0);
+            ui.quad(Quad::new(kx - k * 0.65, cy - k * 0.65, k * 1.3, k * 1.3, with_alpha(accent, 0.35)).radius(k * 0.65).soft(3.0));
+            ui.quad(Quad::new(kx - k * 0.5, cy - k * 0.5, k, k, [1.0; 4]).radius(k * 0.5));
+            if preview_pill {
+                let hfrac = scrub.unwrap_or(((ui.input.cursor.0 - r[0]) / r[2].max(1.0)).clamp(0.0, 1.0));
+                let preview_ms = (hfrac as f64 * dur as f64) / 1000.0;
+                let lbl = format::clock(preview_ms);
+                let pw = ui.measure(&lbl, 10.0, 600) + 10.0;
+                let ph = 18.0;
+                let px = (r[0] + r[2] * hfrac - pw * 0.5).clamp(r[0], (r[0] + r[2] - pw).max(r[0]));
+                let py = cy - ph - 8.0;
+                let theme = ui.cx.theme;
+                ui.quad(Quad::new(px, py, pw, ph, theme.menu).radius(6.0).border(1.0, theme.border));
+                ui.label_ltr(&lbl, 10.0, 600, px, pw, py + ph * 0.5, Align::Center, theme.text);
+            }
+        }
+        (scrub.map_or(pos, |f| (f as f64 * dur as f64) as i64), active)
+    }
+
+    /// Middle-click on the media tile: mute/unmute the playing app in the mixer (or toggle play/pause if absent).
+    fn middle_click(&mut self, ui: &mut Ui, r: [f32; 4], m: &Value) {
+        if !flag(m, "available") || !ui.clicked_with(r, crate::dock::Button::Middle) {
+            return;
+        }
+        let key = exe_key(text(m, "sourceApp"));
+        let mixer = ui.cx.data.get("mixer");
+        if let Some(app) = mixer.as_array().into_iter().flatten().find(|a| !flag(a, "isSystem") && same_app(&key, &exe_key(text(a, "exe")))) {
+            let pid = num(app, "pid").unwrap_or(0.0) as u32;
+            ui.act(Act::AppMute(pid, !flag(app, "muted")));
+        } else {
+            ui.act(Act::Poke(Need::Mixer));
+            ui.act(Act::Media(MediaCommand::TogglePlayPause));
+        }
     }
 
     /// Wheel over the tile: the source app's own mixer volume, with a short « Spotify 45% » badge.
@@ -274,7 +379,7 @@ impl DockWidget for Media {
         let thumb = text(m, "thumbnail");
         ui.quad(Quad::new(art[0], art[1], side, side, cx.theme.card_hover).radius(12.0));
         // The floating player's own key: the one its small card already loaded.
-        if thumb.is_empty() || !ui.picture(&crate::island::cover_key(thumb), thumb, art, true, 12.0) {
+        if !self.paint_cover(ui, art, 12.0, thumb, crate::island::cover_key) {
             ui.music_note(art, text_c);
         }
         let tx = pad + side + 12.0;
@@ -293,8 +398,17 @@ impl DockWidget for Media {
         let sy = art[1] + side + 14.0;
         let seek = [r[0] + pad, sy, r[2] - 2.0 * pad, 4.0];
         let dur = num(m, "durationMs").unwrap_or(0.0);
+        let mut on_seek = false;
         if dur > 0.0 {
-            let pos = self.seek_bar(ui, seek, [0.0; 4], m);
+            let pos = if flag(m, "canSeek") {
+                let (p, hit_seek) = self.seek_bar(ui, seek, [0.0; 4], m, true);
+                on_seek = hit_seek;
+                p
+            } else {
+                let p = self.position(m);
+                ui.progress_ltr(seek, (p as f32 / dur as f32).clamp(0.0, 1.0), ui.t().accent);
+                p
+            };
             ui.label_ltr(&format::clock(pos as f64 / 1000.0), 10.5, 500, seek[0], seek[2], sy + 14.0, Align::Start, muted);
             ui.label_ltr(&format::clock(dur / 1000.0), 10.5, 500, seek[0], seek[2], sy + 14.0, Align::End, muted);
         }
@@ -316,8 +430,9 @@ impl DockWidget for Media {
             hit = true;
         }
         self.wheel(ui, r, m);
+        self.middle_click(ui, r, m);
         self.badge(ui, r, m);
-        let on_seek = ui.hovered([seek[0], seek[1] - 8.0, seek[2], 20.0]);
+        on_seek |= ui.hovered([seek[0], seek[1] - 8.0, seek[2], 20.0]);
         if card_click && !hit && !on_seek {
             ui.toggle_flyout = true;
         }
@@ -380,13 +495,13 @@ impl DockWidget for Media {
         // Card first (the click lands on it unless a control took it).
         let card_click = ui.card(r, true);
         let backdrop = ui.backdrop_cover && !thumb.is_empty();
-        let on_cover = backdrop || (!thumb.is_empty() && full && ui.picture(&hash_key("cover", thumb), thumb, r, true, cx.card_radius));
+        let on_cover = backdrop || (full && self.paint_cover(ui, r, cx.card_radius, thumb, Self::cover_key_str));
         if on_cover && !backdrop {
             // `.lb-cover-scrim`: keeps white text readable over any cover.
             ui.quad(Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]).radius(cx.card_radius).ramp(1.0, [0.0, 0.55, 1.0], [[0.0, 0.0, 0.0, 0.62], [0.0, 0.0, 0.0, 0.42], [0.0, 0.0, 0.0, 0.3]]));
         } else {
             ui.quad(Quad::new(art[0], art[1], art[2], art[3], cx.theme.card_hover).radius(inner_radius));
-            if thumb.is_empty() || !ui.picture(&hash_key("cover", thumb), thumb, art, true, inner_radius) {
+            if !self.paint_cover(ui, art, inner_radius, thumb, Self::cover_key_str) {
                 ui.music_note(art, text_c);
             }
         }
@@ -397,7 +512,7 @@ impl DockWidget for Media {
         let open_b = (small_b * 2.0 / 3.0).max(12.0);
         let open_w = if text(m, "sourceApp").is_empty() { 0.0 } else { open_b + gap };
         let corner = [ui.at(r, r[2] - end - open_b, open_b), cy - open_b / 2.0, open_b, open_b];
-        let hit = self.transport(ui, r, m, full, on_cover, open_w) | ui.hovered(corner);
+        let mut hit = self.transport(ui, r, m, full, on_cover, open_w) | ui.hovered(corner);
         if ui.hovered(r) {
             open_source(ui, corner, m, ui.media_ink(ink));
         }
@@ -414,55 +529,60 @@ impl DockWidget for Media {
         ui.label(text(m, "title"), font, 600, ui.at(r, x, w), w, title_cy, Align::Start, ink);
         // A wide tile shows the sung line in place of the artist (same LRCLIB lines as the floating player).
         let mut line = None;
-        if (full || ui.dock_lyric.is_some()) && cx.settings.show_lyrics {
-            let key = lyrics_key(text(m, "artist"), text(m, "title"));
-            if key != self.asked {
-                self.asked = key.clone();
-                let dur_ms = num(m, "durationMs").unwrap_or(0.0).round() as i64;
-                ui.act(Act::Lyrics(text(m, "artist").into(), text(m, "title").into(), text(m, "album").into(), dur_ms, text(m, "sourceApp").into()));
+        if (full || ui.dock_lyric.is_some()) && cx.settings.show_lyrics && self.sync_lyrics(ui, m) {
+            let pos = self.position(m);
+            let lines = &self.lyrics_cache.2;
+            let i = lucent_core::providers::lyrics::current(lines, pos);
+            let next = lines.get(i.map_or(0, |i| i + 1)).map(|n| n.0);
+            let playing = text(m, "status") == "Playing";
+            if let (Some(n), true) = (next, playing) {
+                ui.wake_in(((n - pos).max(30) as f32) / 1000.0);
             }
-            let ly = cx.data.get("lyrics");
-            if ly.get("key").and_then(Value::as_str) == Some(key.as_str()) {
-                let lines: Vec<(i64, String)> = ly.get("lines").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default();
-                if !lines.is_empty() {
-                    let pos = self.position(m);
-                    let i = lucent_core::providers::lyrics::current(&lines, pos);
-                    let next = lines.get(i.map_or(0, |i| i + 1)).map(|n| n.0);
-                    if let (Some(n), true) = (next, text(m, "status") == "Playing") {
-                        ui.wake_in(((n - pos).max(30) as f32) / 1000.0);
-                    }
-                    // The line lit whole once it starts; a line wider than the tile scrolls over its time (`progress`).
-                    let t = i.map_or(0.0, |i| lucent_core::providers::lyrics::sung(&lines, i, pos));
-                    let p = i.map_or(0.0, |i| lucent_core::providers::lyrics::progress(&lines, i, pos));
-                    let sung_line = i.map(|i| lines[i].1.clone()).filter(|t| !t.is_empty());
-                    if let Some(slot) = &mut ui.dock_lyric {
-                        if let Some(l) = sung_line.filter(|s| !s.trim().is_empty()) {
-                            let dock_p = i.map_or(p, |idx| {
-                                let start = lines[idx].0;
-                                let raw_dur = lines.get(idx + 1).map_or(4000, |n| (n.0 - start).max(1));
-                                // Cap long post-line instrumental pauses so slow songs still sweep at a natural singing pace.
-                                let cap_ms = (3200 + (l.chars().count() as i64) * 130).clamp(3200, 7500);
-                                let eff_dur = raw_dur.min(cap_ms).max(1);
-                                ((pos - start) as f32 / eff_dur as f32).clamp(0.0, 1.0)
-                            });
-                            slot.get_or_insert(super::DockLyric {
-                                center: r[0] + r[2] / 2.0,
-                                text: l,
-                                progress: dock_p,
-                                playing: text(m, "status") == "Playing",
-                            });
-                        }
-                    } else {
-                        if sung_line.is_some() && t < 1.0 && text(m, "status") == "Playing" {
-                            ui.wake_in(1.0 / 60.0);
-                        }
-                        // The ♪ of an instrumental gap is not sung: drawn whole.
-                        line = Some(match sung_line {
-                            Some(l) => (l, t, p),
-                            None => ("♪".into(), 1.0, 1.0),
+            // The line lit whole once it starts; a line wider than the tile scrolls over its time (`progress`).
+            let t = i.map_or(0.0, |i| lucent_core::providers::lyrics::sung(lines, i, pos));
+            let p = i.map_or(0.0, |i| lucent_core::providers::lyrics::progress(lines, i, pos));
+            let sung_line = i.map(|i| lines[i].1.clone()).filter(|t| !t.trim().is_empty());
+            if let Some(slot) = &mut ui.dock_lyric {
+                if let Some(l) = sung_line {
+                    let dock_p = i.map_or(p, |idx| {
+                        let start = lines[idx].0;
+                        let raw_dur = lines.get(idx + 1).map_or(4000, |n| (n.0 - start).max(1));
+                        // Cap long post-line instrumental pauses so slow songs still sweep at a natural singing pace.
+                        let cap_ms = (3200 + (l.chars().count() as i64) * 130).clamp(3200, 7500);
+                        let eff_dur = raw_dur.min(cap_ms).max(1);
+                        ((pos - start) as f32 / eff_dur as f32).clamp(0.0, 1.0)
+                    });
+                    slot.get_or_insert(super::DockLyric {
+                        center: r[0] + r[2] / 2.0,
+                        text: l,
+                        progress: dock_p,
+                        playing,
+                    });
+                } else if playing {
+                    // Instrumental intro or break between sung lines: gentle breathing dots when another line is coming up.
+                    let next_non_empty = lines.iter().skip(i.map_or(0, |idx| idx + 1)).find(|(_, s)| !s.trim().is_empty());
+                    if let Some((next_ms, _)) = next_non_empty {
+                        let gap_start = i.map_or(0, |idx| lines[idx].0);
+                        let span_ms = (next_ms - gap_start).max(1);
+                        let gap_p = ((pos - gap_start) as f32 / span_ms as f32).clamp(0.0, 1.0);
+                        slot.get_or_insert(super::DockLyric {
+                            center: r[0] + r[2] / 2.0,
+                            text: "• • •".into(),
+                            progress: gap_p,
+                            playing: true,
                         });
+                        ui.wake_in(1.0 / 30.0);
                     }
                 }
+            } else {
+                if sung_line.is_some() && t < 1.0 && playing {
+                    ui.wake_in(1.0 / 60.0);
+                }
+                // The ♪ of an instrumental gap is not sung: drawn whole.
+                line = Some(match sung_line {
+                    Some(l) => (l, t, p),
+                    None => ("♪".into(), 1.0, 1.0),
+                });
             }
         }
         match line {
@@ -501,9 +621,11 @@ impl DockWidget for Media {
         if seek {
             let inset = cx.card_radius.min(14.0);
             let controls = [ui.at(r, r[2] - end - controls_w, controls_w), cy - play_b / 2.0, controls_w, play_b];
-            self.seek_bar(ui, [r[0] + inset, seek_y, r[2] - 2.0 * inset, bar_h], controls, m);
+            let (_, seek_hit) = self.seek_bar(ui, [r[0] + inset, seek_y, r[2] - 2.0 * inset, bar_h], controls, m, false);
+            hit |= seek_hit;
         }
         self.wheel(ui, r, m);
+        self.middle_click(ui, r, m);
         self.badge(ui, r, m);
         if card_click && !hit {
             ui.toggle_flyout = true;
@@ -517,19 +639,62 @@ impl DockWidget for Media {
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
         let cx = ui.cx;
         let m = cx.data.get("media:state");
-        let (text_c, muted_c, track, hover) = (cx.theme.text, cx.theme.muted, cx.theme.track, cx.theme.card_hover);
+        let (text_c, muted_c, track, hover, accent) = (cx.theme.text, cx.theme.muted, cx.theme.track, cx.theme.card_hover, cx.theme.accent);
         let (font, small) = (cx.size.font, cx.size.small);
         let mut y = r[1];
-        let side = r[2];
+
+        // Multi-session switcher: when multiple SMTC players are running (e.g. Spotify + browser), switch live.
+        let sessions = m.get("sessions").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        if sessions.len() > 1 {
+            let shown = sessions.len().min(4);
+            let gap = 5.0;
+            let pill_w = ((r[2] - gap * (shown - 1) as f32) / shown as f32).max(40.0);
+            let pill_h = 24.0;
+            for (idx, s) in sessions.iter().take(shown).enumerate() {
+                let aumid = text(s, "sourceApp");
+                let active = flag(s, "active");
+                let is_playing = text(s, "status") == "Playing";
+                let pr = [ui.at(r, idx as f32 * (pill_w + gap), pill_w), y, pill_w, pill_h];
+                let bg = if active {
+                    with_alpha(accent, 0.24)
+                } else if ui.hovered(pr) {
+                    hover
+                } else {
+                    track
+                };
+                let border = if active { with_alpha(accent, 0.65) } else { [0.0; 4] };
+                ui.quad(Quad::new(pr[0], pr[1], pr[2], pr[3], bg).radius(8.0).border(1.0, border));
+                let dot_pad = if is_playing {
+                    let dx = ui.at(pr, 7.0, 5.0);
+                    ui.quad(Quad::new(dx, pr[1] + pill_h * 0.5 - 2.5, 5.0, 5.0, if active { accent } else { super::ui::GREEN }).radius(2.5));
+                    14.0
+                } else {
+                    6.0
+                };
+                let name = source_name(aumid);
+                let lbl = if name.is_empty() { "Media".to_string() } else { name };
+                ui.label(&lbl, 11.0, if active { 600 } else { 400 }, ui.at(pr, dot_pad, pr[2] - dot_pad - 5.0), pr[2] - dot_pad - 5.0, pr[1] + pill_h * 0.5, Align::Start, if active { text_c } else { muted_c });
+                if ui.clicked(pr) && !active && !aumid.is_empty() {
+                    ui.act(Act::SelectMediaSession(Some(aumid.to_string())));
+                }
+            }
+            y += pill_h + 10.0;
+        }
+
+        let side = if self.show_lyrics_drawer { (r[2] * 0.56).round() } else { r[2] };
+        let art_x = r[0] + (r[2] - side) * 0.5;
+        let art_r = [art_x, y, side, side];
         // « Ambiance Musique »: the cover's own colour glows under it.
         if let Some(c) = cx.data.get("ambient:palette").get(0).and_then(|c| serde_json::from_value::<[f32; 3]>(c.clone()).ok()) {
-            ui.quad(Quad::new(r[0] + 8.0, y + 14.0, side - 16.0, side - 8.0, [c[0], c[1], c[2], 0.55]).radius(18.0).soft(22.0));
+            ui.quad(Quad::new(art_x + 8.0, y + 14.0, side - 16.0, side - 8.0, [c[0], c[1], c[2], 0.55]).radius(18.0).soft(22.0));
         }
-        ui.quad(Quad::new(r[0], y, side, side, hover).radius(12.0));
+        ui.quad(Quad::new(art_x, y, side, side, hover).radius(12.0));
         let thumb = text(m, "thumbnail");
-        if thumb.is_empty() || !ui.picture(&hash_key("cover", thumb), thumb, [r[0], y, side, side], true, 12.0) {
-            ui.music_note([r[0], y, side, side], text_c);
+        if !self.paint_cover(ui, art_r, 12.0, thumb, Self::cover_key_str) {
+            ui.music_note(art_r, text_c);
         }
+        self.wheel(ui, art_r, m);
+        self.badge(ui, art_r, m);
         y += side + 12.0;
         let title = match text(m, "title") {
             "" => cx.t("media.notPlaying"),
@@ -544,7 +709,7 @@ impl DockWidget for Media {
         ui.label(&second, small, 400, r[0], r[2], y + 8.0, Align::Start, muted_c);
         y += 26.0;
         if flag(m, "canSeek") && num(m, "durationMs").unwrap_or(0.0) > 0.0 {
-            let pos = self.seek_bar(ui, [r[0], y, r[2], 4.0], [0.0; 4], m);
+            let (pos, _) = self.seek_bar(ui, [r[0], y, r[2], 4.0], [0.0; 4], m, true);
             let dur = num(m, "durationMs").unwrap_or(0.0) as i64;
             y += 14.0;
             ui.label_ltr(&format::clock(pos as f64 / 1000.0), small, 500, r[0], r[2], y, Align::Start, muted_c);
@@ -567,7 +732,85 @@ impl DockWidget for Media {
         if ui.icon_button([mid + 22.0 + 16.0, cyt - 18.0, 36.0, 36.0], glyph::NEXT, 16.0, if cn { ink } else { faint }, None) && cn {
             ui.act(Act::Media(MediaCommand::Next));
         }
+        let has_lyrics = cx.settings.show_lyrics && flag(m, "available") && !text(m, "title").is_empty() && self.sync_lyrics(ui, m) && self.lyrics_cache.2.iter().any(|(_, s)| !s.trim().is_empty());
+        if has_lyrics {
+            let lb = [r[0] + r[2] - 32.0, cyt - 16.0, 32.0, 32.0];
+            let filled = self.show_lyrics_drawer.then(|| with_alpha(accent, 0.24));
+            let lcol = if self.show_lyrics_drawer { accent } else { muted_c };
+            if ui.icon_button(lb, glyph::MUSIC, 14.0, lcol, filled) {
+                self.show_lyrics_drawer = !self.show_lyrics_drawer;
+                self.last_lyric_idx = None;
+            }
+        } else {
+            self.show_lyrics_drawer = false;
+        }
         y += 44.0;
+
+        // Interactive click-to-seek synced lyrics drawer.
+        if self.show_lyrics_drawer && has_lyrics {
+            y += 8.0;
+            ui.hairline(r[0], y, r[2]);
+            y += 8.0;
+            let pos = self.position(m);
+            let can_seek = flag(m, "canSeek") && num(m, "durationMs").unwrap_or(0.0) > 0.0;
+            let raw_cur = lucent_core::providers::lyrics::current(&self.lyrics_cache.2, pos);
+            let visible: Vec<(usize, i64, String)> = self
+                .lyrics_cache
+                .2
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, s))| !s.trim().is_empty())
+                .map(|(orig, (ms, s))| (orig, *ms, s.clone()))
+                .collect();
+            let cur_row = raw_cur.and_then(|ci| visible.iter().position(|(orig, _, _)| *orig == ci));
+            let row_h = 26.0;
+            let avail_h = (r[3] - (y - r[1]) - if flag(m, "isLiner") { 44.0 } else { 0.0 }).clamp(row_h * 2.0, 182.0);
+            let view_h = (visible.len() as f32 * row_h).min(avail_h);
+            if cur_row != self.last_lyric_idx {
+                self.last_lyric_idx = cur_row;
+                if let Some(ci) = cur_row {
+                    ui.scroll_to(77, (ci as f32 * row_h - view_h * 0.42).max(0.0));
+                }
+            }
+            let list_top = y;
+            let mut seek_to = None;
+            ui.scroll(77, [r[0], list_top, r[2], view_h], visible.len() as f32 * row_h, |ui, off| {
+                for (row_idx, (_, ms, line_text)) in visible.iter().enumerate() {
+                    let ry = list_top + row_idx as f32 * row_h - off;
+                    if ry + row_h < list_top || ry > list_top + view_h {
+                        continue;
+                    }
+                    let rr = [r[0], ry, r[2], row_h];
+                    let is_cur = cur_row == Some(row_idx);
+                    let is_past = cur_row.is_some_and(|ci| row_idx < ci);
+                    if is_cur {
+                        ui.quad(Quad::new(rr[0], rr[1] + 1.0, rr[2], rr[3] - 2.0, with_alpha(accent, 0.14)).radius(7.0));
+                        ui.quad(Quad::new(ui.at(rr, 2.0, 2.5), rr[1] + 5.0, 2.5, rr[3] - 10.0, accent).radius(1.25));
+                    }
+                    if can_seek && ui.row(rr) {
+                        seek_to = Some(*ms);
+                    }
+                    let col = if is_cur {
+                        text_c
+                    } else if is_past {
+                        with_alpha(text_c, 0.36)
+                    } else {
+                        with_alpha(text_c, 0.62)
+                    };
+                    let weight = if is_cur { 600 } else { 400 };
+                    ui.label(line_text, 12.0, weight, ui.at(rr, 10.0, rr[2] - 16.0), rr[2] - 16.0, ry + row_h * 0.5, Align::Start, col);
+                }
+            });
+            if let Some(ms) = seek_to {
+                self.held = Some((ms, Instant::now(), num(m, "positionAt").unwrap_or(0.0) as i64));
+                ui.act(Act::Seek(ms));
+            }
+            if playing {
+                ui.wake_in(0.25);
+            }
+            y += view_h;
+        }
+
         if flag(m, "isLiner") {
             y += 12.0;
             let b = [r[0], y, r[2], 32.0];
@@ -861,7 +1104,7 @@ mod tests {
         use crate::widgets::ui::{Input, pointer::with_ui};
         let m = json!({ "status": "Paused", "positionMs": 12_000, "positionAt": 0, "durationMs": 200_000 });
         let (mut media, mut input) = (Media::default(), Input::default());
-        let mut shown = |input: &mut Input| with_ui(input, lucent_core::i18n::Lang::En, |ui| media.seek_bar(ui, [0.0, 50.0, 200.0, 4.0], [0.0; 4], &m));
+        let mut shown = |input: &mut Input| with_ui(input, lucent_core::i18n::Lang::En, |ui| media.seek_bar(ui, [0.0, 50.0, 200.0, 4.0], [0.0; 4], &m, false).0);
         assert_eq!(shown(&mut input), 12_000);
         input.pointer_down(crate::dock::Button::Left, (20.0, 52.0));
         assert!((shown(&mut input) - 20_000).abs() < 50);
