@@ -47,6 +47,8 @@ pub enum Act {
     Media(MediaCommand),
     Seek(i64),
     SelectMediaSession(Option<String>),
+    /// Persist Start menu expanded flag and custom width / middle height / grid rows.
+    StartMenuSize { expanded: bool, width: f64, height: f64, rows: u32 },
     Brightness(String, u32),
     /// Every display: a level, or (true) a step up or down.
     BrightnessAll(i32, bool),
@@ -428,8 +430,80 @@ fn slow(name: &str, f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name(format!("lucent-act-{name}")).spawn(f);
 }
 
-/// Lyrics already fetched this session, by `lyrics_key` (an empty list = LRCLIB has none).
-static LYRICS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Value>>> = std::sync::LazyLock::new(Default::default);
+#[derive(Debug, PartialEq)]
+enum Bright {
+    One(String, u32),
+    /// Every display: to a level, or by a step.
+    All(i32, bool),
+}
+
+/// Adds a brightness request, folded into the last one when it only updates it.
+fn queue_bright(queue: &mut Vec<Bright>, next: Bright) {
+    match (queue.last_mut(), next) {
+        (Some(Bright::One(a, level)), Bright::One(b, p)) if *a == b => *level = p,
+        (Some(Bright::All(sum, true)), Bright::All(v, true)) => *sum += v,
+        (_, next @ Bright::All(_, false)) => {
+            queue.clear();
+            queue.push(next);
+        }
+        (_, next) => queue.push(next),
+    }
+}
+
+/// One thread for every brightness change. A monitor takes 50 ms or more per write (DDC/CI): a slider drag skips to its
+/// latest value, always ends on the last one, and the levels are read back once it has.
+fn brighten(request: Bright, poller: &Poller) {
+    static WORKER: OnceLock<Sender<Bright>> = OnceLock::new();
+    let tx = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel();
+        let poller = poller.clone();
+        slow("brightness", move || {
+            while let Ok(first) = rx.recv() {
+                let mut queue = vec![first];
+                loop {
+                    while let Ok(next) = rx.try_recv() {
+                        queue_bright(&mut queue, next);
+                    }
+                    if queue.is_empty() {
+                        break;
+                    }
+                    match queue.remove(0) {
+                        Bright::One(id, p) => report("brightness", brightness::set(&id, p).map(drop)),
+                        Bright::All(v, step) => {
+                            for d in brightness::list() {
+                                let p = if step { d.percent as i32 + v } else { v };
+                                report("brightness", brightness::set(&d.id, p.clamp(0, 100) as u32).map(drop));
+                            }
+                        }
+                    }
+                }
+                poller.now(Need::Brightness);
+            }
+        });
+        tx
+    });
+    let _ = tx.send(request);
+}
+
+/// Lyrics already fetched this session, by `lyrics_key` (an empty list = LRCLIB has none), and whether the track's
+/// length was known then (without it another cut can match).
+static LYRICS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (bool, Value)>>> = std::sync::LazyLock::new(Default::default);
+
+/// Players often name a track before giving its length. True once the length is there, or 300 ms after `key` was first
+/// seen without it.
+pub(crate) fn lyrics_ready(wait: &mut Option<(String, Instant)>, key: &str, dur_ms: i64) -> bool {
+    if dur_ms <= 0 {
+        let since = match wait {
+            Some((k, at)) if k == key => *at,
+            _ => wait.insert((key.to_owned(), Instant::now())).1,
+        };
+        if since.elapsed() < Duration::from_millis(300) {
+            return false;
+        }
+    }
+    *wait = None;
+    true
+}
 
 /// The track a `lyrics` answer belongs to.
 pub fn lyrics_key(artist: &str, title: &str) -> String {
@@ -603,17 +677,8 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::Media(c) => report("media", media_smtc::send(c)),
         Act::Seek(ms) => report("seek", media_smtc::seek(ms)),
         Act::SelectMediaSession(aumid) => report("media session", media_smtc::select_session(aumid)),
-        Act::Brightness(id, p) => {
-            report("brightness", brightness::set(&id, p).map(drop));
-            poller.now(Need::Brightness);
-        }
-        Act::BrightnessAll(v, step) => {
-            for d in brightness::list() {
-                let p = if step { d.percent as i32 + v } else { v };
-                report("brightness", brightness::set(&d.id, p.clamp(0, 100) as u32).map(drop));
-            }
-            poller.now(Need::Brightness);
-        }
+        Act::Brightness(id, p) => brighten(Bright::One(id, p), poller),
+        Act::BrightnessAll(v, step) => brighten(Bright::All(v, step), poller),
         Act::MicMute(m) => match microphone::set_mute(m) {
             Ok(s) => emit("mic", value(&s)),
             Err(e) => report("microphone", Err(e)),
@@ -624,8 +689,11 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::ClipDelete(id) => emit("clipboard:changed", value(&clipboard::delete(id))),
         Act::ClipClear => emit("clipboard:changed", value(&clipboard::clear())),
         Act::Lyrics(artist, title, album, dur_ms, source) => {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static LYRICS_GEN: AtomicU64 = AtomicU64::new(0);
+            let seq = LYRICS_GEN.fetch_add(1, Ordering::SeqCst) + 1;
             let key = lyrics_key(&artist, &title);
-            if let Some(lines) = LYRICS.lock().ok().and_then(|c| c.get(&key).cloned()) {
+            if let Some((_, lines)) = LYRICS.lock().ok().and_then(|c| c.get(&key).filter(|(timed, _)| *timed || dur_ms <= 0).cloned()) {
                 emit("lyrics", serde_json::json!({ "key": key, "lines": lines }));
                 return;
             }
@@ -648,10 +716,13 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                         if c.len() >= 64 {
                             c.clear();
                         }
-                        c.insert(key.clone(), lines.clone());
+                        c.insert(key.clone(), (dur_ms > 0, lines.clone()));
                     }
                 }
-                host.emit("lyrics", serde_json::json!({ "key": key, "lines": lines }));
+                // Drop stale responses from an earlier track so they never hide or replace the current track's lyrics.
+                if LYRICS_GEN.load(Ordering::SeqCst) == seq {
+                    host.emit("lyrics", serde_json::json!({ "key": key, "lines": lines }));
+                }
             });
         }
         Act::CopyText(t) => report("copy", clipboard::copy_text(&t)),
@@ -689,27 +760,53 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             });
         }
         Act::Search(q) => {
-            let (hits, files) = if app_search::looks_like_path(&q) {
-                (value(&app_search::complete_path(&q)), Value::Array(Vec::new()))
-            } else {
-                let mut hits = app_search::search(&q);
-                let own = games_app(host);
-                if means_games(&q, &own.name) {
-                    hits.insert(0, own);
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEARCH_GEN: AtomicU64 = AtomicU64::new(0);
+            let seq = SEARCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+            let host = host.clone();
+            let exes_first = host.settings().search_exes_first;
+            // Offload search off the action thread so heavy file_search scans never stall volume/media/clicks.
+            slow("search", move || {
+                if SEARCH_GEN.load(Ordering::SeqCst) != seq {
+                    return;
                 }
-                let mut files = lucent_core::win32::file_search::search(&q, 5);
-                // « ouvre spotify stp »: what the sentence is about, after what matches it whole.
-                if let Some((what, _)) = super::say::subject(&q) {
-                    hits.extend(app_search::search(&what));
-                    files.extend(lucent_core::win32::file_search::search(&what, 5));
-                    let mut seen = std::collections::HashSet::new();
-                    hits.retain(|h| seen.insert(h.path.clone()));
-                    files.retain(|f| seen.insert(f.path.clone()));
-                    files.truncate(5);
+                let (hits, files) = if app_search::looks_like_path(&q) {
+                    (value(&app_search::complete_path(&q)), Value::Array(Vec::new()))
+                } else {
+                    // Ranked against the words that found them: « open spotify » matches no app name whole.
+                    let apps = |q: &str| {
+                        let hits = app_search::search_with_limit(q, 32, exes_first);
+                        let exes = if exes_first { lucent_core::win32::file_search::search_exes(q, 16) } else { Vec::new() };
+                        if exes.is_empty() { hits } else { app_search::merge_exe_hits(q, hits, &exes, 32) }
+                    };
+                    let mut hits = apps(&q);
+                    if SEARCH_GEN.load(Ordering::SeqCst) != seq {
+                        return;
+                    }
+                    let mut files = lucent_core::win32::file_search::search(&q, 12);
+                    // « ouvre spotify stp »: what the sentence is about, after what matches it whole.
+                    if let Some((what, _)) = super::say::subject(&q) {
+                        hits.extend(apps(&what));
+                        files.extend(lucent_core::win32::file_search::search(&what, 12));
+                        let mut seen = std::collections::HashSet::new();
+                        hits.retain(|h| seen.insert(h.path.to_ascii_lowercase()));
+                        files.retain(|f| seen.insert(f.path.to_ascii_lowercase()));
+                        files.truncate(12);
+                    }
+                    if exes_first {
+                        let promoted: std::collections::HashSet<String> = hits.iter().map(|h| h.path.to_ascii_lowercase()).collect();
+                        files.retain(|f| !promoted.contains(&f.path.to_ascii_lowercase()));
+                    }
+                    let own = games_app(&host);
+                    if means_games(&q, &own.name) {
+                        hits.insert(0, own);
+                    }
+                    (value(&hits), value(&files))
+                };
+                if SEARCH_GEN.load(Ordering::SeqCst) == seq {
+                    host.emit("search", serde_json::json!({ "query": q, "hits": hits, "files": files, "paths": app_search::looks_like_path(&q) }));
                 }
-                (value(&hits), value(&files))
-            };
-            emit("search", serde_json::json!({ "query": q, "hits": hits, "files": files, "paths": app_search::looks_like_path(&q) }));
+            });
         }
         Act::LoadTodos(list) => todos(host, &list, Ok(())),
         Act::TodoAdd(list, text) => {
@@ -982,6 +1079,12 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             slow("diagnostics", move || report("diagnostics export", crate::diag::export(&host, owner, lang)));
         }
         Act::Dnd(on) => edit_settings(host, |s| s.do_not_disturb = on),
+        Act::StartMenuSize { expanded, width, height, rows } => edit_settings(host, |s| {
+            s.start_menu_expanded = expanded;
+            s.start_menu_width = width;
+            s.start_menu_height = height;
+            s.start_menu_rows = rows;
+        }),
         Act::Flag(name, on) => edit_settings(host, |s| match name {
             "clear" => s.clear_mode = on,
             "ambiance" => s.music_ambiance = on,
@@ -1017,5 +1120,25 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 poller.now(Need::Wifi);
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod bright_tests {
+    use super::*;
+
+    #[test]
+    fn a_brightness_drag_ends_on_its_last_value() {
+        let mut q = Vec::new();
+        for p in [10, 40, 70] {
+            queue_bright(&mut q, Bright::One("a".into(), p));
+        }
+        queue_bright(&mut q, Bright::One("b".into(), 5));
+        assert_eq!(q, [Bright::One("a".into(), 70), Bright::One("b".into(), 5)]);
+        queue_bright(&mut q, Bright::All(10, true));
+        queue_bright(&mut q, Bright::All(-4, true));
+        assert_eq!(q.last(), Some(&Bright::All(6, true)));
+        queue_bright(&mut q, Bright::All(50, false));
+        assert_eq!(q, [Bright::All(50, false)]);
     }
 }

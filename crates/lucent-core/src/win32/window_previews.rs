@@ -15,9 +15,7 @@ use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, ReleaseDC, SelectObject,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, IsHungAppWindow, IsIconic, SW_RESTORE, ShowWindow,
-};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsHungAppWindow, IsIconic};
 
 use super::apps_enum;
 
@@ -162,10 +160,8 @@ pub fn focus(hwnd: i64) -> Result<(), String> {
         return Err("window is not an open app window".into());
     }
     let h = hwnd_of(hwnd);
-    unsafe {
-        if IsIconic(h).as_bool() {
-            let _ = ShowWindow(h, SW_RESTORE);
-        }
+    if unsafe { IsIconic(h).as_bool() } {
+        apps_enum::restore_window(h);
     }
     apps_enum::focus(h);
     Ok(())
@@ -197,8 +193,7 @@ pub fn fit_in(boxed: RECT, src_w: i32, src_h: i32) -> RECT {
 /// inside the window `dest`; its other live thumbnails are removed. An empty list removes them all.
 pub fn set_live(dest: isize, scale: f64, mut items: Vec<(i64, [f64; 4])>) -> Result<(), String> {
     if !items.is_empty() {
-        let listed_now: Vec<i64> = apps_enum::list_apps().iter().flat_map(|a| a.windows.iter().map(|w| w.hwnd)).collect();
-        items.retain(|(h, _)| listed_now.contains(h));
+        items.retain(|(h, _)| apps_enum::listed(*h));
     }
     show_live(dest, scale, items)
 }
@@ -244,7 +239,7 @@ pub fn show_live(dest: isize, scale: f64, items: Vec<(i64, [f64; 4])>) -> Result
             }
             live.retain(|(_, _, t)| *t != thumb);
         };
-        // Crop Windows 10/11's invisible resize borders, clamped strictly inside the thumbnail's source size.
+        // Crop Windows 10/11's invisible resize borders, clamped to the thumbnail's source size.
         let mut outer = RECT::default();
         let mut frame = RECT::default();
         unsafe {

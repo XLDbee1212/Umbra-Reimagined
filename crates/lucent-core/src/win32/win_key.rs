@@ -574,8 +574,7 @@ fn alt_tab(vk: u32, pressed: bool, alt: bool) -> bool {
 unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, PostThreadMessageW, WM_KEYDOWN, WM_SYSKEYDOWN};
     let keys = KEYS.load(Ordering::SeqCst);
-    // Win+L / UAC / Ctrl+Alt+Del deliver the Win key-up on the secure desktop, invisible to WH_KEYBOARD_LL.
-    // Clear stale replayed Win state once the key is no longer physically held so Alt+Tab and lone Win recover.
+    // Win+L / UAC / Ctrl+Alt+Del deliver Win key-up on the secure desktop: clear stale state once unheld.
     let stale_win = WIN_DOWN.load(Ordering::SeqCst);
     if stale_win != 0 && WIN_CHORD.load(Ordering::SeqCst) && !held(stale_win as u16) {
         WIN_DOWN.store(0, Ordering::SeqCst);

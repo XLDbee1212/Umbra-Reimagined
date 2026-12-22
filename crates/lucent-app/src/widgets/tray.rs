@@ -116,7 +116,7 @@ fn grid_w(size: &Size) -> f32 {
 }
 
 /// The tile's width: the icon size + 10 px (`calc(var(--lb-icon) + 10px)`), the USB pill the same.
-fn chevron_width(size: &Size) -> f32 {
+pub(crate) fn chevron_width(size: &Size) -> f32 {
     size.icon + 10.0
 }
 
@@ -139,10 +139,36 @@ pub(crate) fn pin_name(icon: &Value) -> String {
     file.strip_suffix(".exe").unwrap_or(file).to_string()
 }
 
+/// The `tray_pinned` entry that keeps this icon: its app's name, plus its id when the app shows several icons.
+pub(crate) fn pin_key(data: &super::data::Data, icon: &Value) -> String {
+    let name = pin_name(icon);
+    if icons(data).filter(|i| pin_name(i) == name).nth(1).is_some() { format!("{name}|{}", text(icon, "id")) } else { name }
+}
+
+/// Each `tray_pinned` entry with the listed icon it stands for, in the order they were kept. Exact ids are matched
+/// first, so a name never takes the icon another entry asks for by id.
+fn kept_pins<'a>(data: &'a super::data::Data, pins: &'a [String]) -> Vec<(&'a str, &'a Value)> {
+    let all: Vec<&Value> = icons(data).collect();
+    let mut found: Vec<Option<&Value>> =
+        pins.iter().map(|pin| pin.split_once('|').and_then(|(_, id)| all.iter().copied().find(|i| text(i, "id") == id))).collect();
+    for (n, pin) in pins.iter().enumerate() {
+        if found[n].is_none() {
+            let app = pin.split_once('|').map_or(pin.as_str(), |(app, _)| app);
+            let free = |i: &&Value| pin_name(i) == app && !found.iter().flatten().any(|taken| text(taken, "id") == text(i, "id"));
+            found[n] = all.iter().copied().find(free);
+        }
+    }
+    pins.iter().zip(found).filter_map(|(pin, icon)| Some((pin.as_str(), icon?))).collect()
+}
+
+/// The `tray_pinned` entry that keeps the icon listed as `id`, if any does.
+pub(crate) fn pin_of<'a>(data: &'a super::data::Data, pins: &'a [String], id: &str) -> Option<&'a str> {
+    kept_pins(data, pins).into_iter().find(|(_, icon)| text(icon, "id") == id).map(|(pin, _)| pin)
+}
+
 /// The kept icons of running apps, in the order they were kept.
-fn kept<'a>(cx: &Cx<'a>) -> Vec<&'a Value> {
-    let all = cx.data.get("tray").as_array().map_or(&[][..], Vec::as_slice);
-    cx.settings.tray_pinned.iter().filter_map(|n| all.iter().find(|i| !flag(i, "isSelf") && pin_name(i) == *n)).collect()
+fn kept<'a>(cx: &Cx<'a>) -> Vec<(&'a str, &'a Value)> {
+    kept_pins(cx.data, &cx.settings.tray_pinned)
 }
 
 /// What the app shows now, else the picture of the last listing.
@@ -276,7 +302,7 @@ impl DockWidget for Tray {
         // A left / right bar only has room for the chevron: the kept icons stay in the card.
         let fit = ((r[2] - chevron + 0.5) / slot).max(0.0) as usize;
         self.own_menu.clear();
-        for (i, icon) in kept(cx).into_iter().take(fit).enumerate() {
+        for (i, (pin, icon)) in kept(cx).into_iter().take(fit).enumerate() {
             let b = [ui.at(r, i as f32 * slot, slot), r[1], slot, r[3]];
             if ui.hovered(b) {
                 ui.quad(Quad::new(b[0], b[1], b[2], b[3], cx.theme.card_hover).radius(cx.card_radius.min(8.0)));
@@ -285,9 +311,14 @@ impl DockWidget for Tray {
             let iy = (r[1] + (r[3] - icon_w) / 2.0).round();
             draw_icon(ui, icon, [ix, iy, icon_w, icon_w]);
             let id = text(icon, "id").to_string();
-            if flag(icon, "hasMenu") {
-                self.own_menu.push(b);
-                if ui.clicked_with(b, Button::Right) {
+            // Pinned tray icons always own their right-click so right-clicking them never opens the widget menu.
+            self.own_menu.push(b);
+            if ui.clicked_with(b, Button::Right) {
+                let shift = unsafe { (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x10) as u16 & 0x8000) != 0 };
+                // An app that never registered its icon has no menu of its own to open: Lucent's, like in the card.
+                if shift || !flag(icon, "hasMenu") {
+                    ui.act(Act::TrayMenu(id.clone(), pin.to_owned(), true, flag(icon, "hasMenu")));
+                } else {
                     ui.act(Act::Tray(id.clone(), Action::Menu));
                 }
             }
@@ -370,10 +401,17 @@ impl DockWidget for Tray {
                     ui.close_flyout = true;
                 }
             } else if ui.clicked_with(b, Button::Right) {
-                // The dock's glass menu, at the cursor, over this card (Pin · App menu · Open · Settings · Quit).
-                let pin = pin_name(icon);
-                let on = cx.settings.tray_pinned.contains(&pin);
-                ui.act(Act::TrayMenu(id, pin, on, flag(icon, "hasMenu")));
+                let shift = unsafe { (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x10) as u16 & 0x8000) != 0 };
+                if !shift && flag(icon, "hasMenu") {
+                    // Match Windows: plain right-click opens the app's own native tray menu directly.
+                    ui.act(Act::Tray(id, Action::Menu));
+                    ui.close_flyout = true;
+                } else {
+                    // Shift+right-click (or apps with no registered callback): Lucent's glass menu (Pin / Open / Quit).
+                    let kept = pin_of(cx.data, &cx.settings.tray_pinned, &id).map(str::to_owned);
+                    let on = kept.is_some();
+                    ui.act(Act::TrayMenu(id, kept.unwrap_or_else(|| pin_key(cx.data, icon)), on, flag(icon, "hasMenu")));
+                }
             } else if ui.clicked_with(b, Button::Middle) {
                 // Middle click: quit the app (its windows closed, leftovers ended), like the menu's « Quitter ».
                 ui.act(Act::Tray(id, Action::Quit));

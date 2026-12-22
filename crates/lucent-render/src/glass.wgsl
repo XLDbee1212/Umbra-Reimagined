@@ -127,9 +127,11 @@ fn pw(x: f32, y: f32) -> f32 {
     return pow(max(x, 1e-6), y);
 }
 
-// One layer of the music tint (ellipse 42% x 150% of the resting pill, clear at 72%).
+// One layer of the music tint: smooth quadratic falloff so wide expanded menus never show a hard elliptical seam.
 fn ambLayer(uv: vec2f, cx: f32, k: f32) -> f32 {
-    return k * max(0.0, 1.0 - length((uv - vec2f(cx, 0.5)) / vec2f(0.42, 1.5)) / 0.72);
+    let r = length((uv - vec2f(cx, 0.5)) / vec2f(0.55, 1.6));
+    let w = 1.0 - smoothstep(0.0, 1.0, r);
+    return k * w * w;
 }
 
 fn sdRoundedBox(p: vec2f, b: vec2f, r: f32) -> f32 {
@@ -173,10 +175,8 @@ fn wavePx(x: f32, hp: vec2f) -> f32 {
     }
     let dpr = u_dpr();
     let ph = cu.fx.w;
-    // Mirrored from the centre like an audio waveform: tallest in the middle, spiky crests falling off to the ends.
-    // Smooth |x| (rounded over ~40 px): a plain abs made a sharp kink, a spike, right in the middle.
+    // Smooth |x| (rounded over ~40 px): a plain abs made a sharp kink right in the middle.
     let ax = sqrt(x * x / (dpr * dpr) + 1600.0);
-    // Wide, soft crests with a subtle high-frequency kick harmonic.
     let w1 = 0.5 + 0.5 * sin(ax / 30.0 - 2.3 * ph);
     let w2 = 0.5 + 0.5 * sin(ax / 62.0 + 1.1 * ph);
     let w3 = 0.5 + 0.5 * sin(ax / 19.0 - 3.7 * ph);
@@ -205,7 +205,7 @@ fn sdPill(p: vec2f, hp: vec2f, r: f32) -> f32 {
     let sL = u_hoverActive() * 3.0 * u_dpr() * smoothstep(hp.x - reach, hp.x, -cx);
     let hb = vec2f(hp.x + 0.5 * (sL + sR), hp.y + 0.5 * (bTop + bBot));
     let c = vec2f(0.5 * (sR - sL), 0.5 * (bTop - bBot));
-    return sdRoundedBox(p - c, hb, clamp(r + 0.5 * (bTop + bBot), 0.0, hb.y));
+    return sdRoundedBox(p - c, hb, clamp(r + 0.5 * (bTop + bBot), 0.0, min(hb.x, hb.y)));
 }
 
 // Polynomial smooth minimum (Quilez): the neck between the capsule and a widget drop pulled off / merged back.
@@ -236,20 +236,29 @@ fn outside(p: vec2f, hp: vec2f, r: f32, d: f32, steep: f32) -> f32 {
     return shadow + glow - shadow * glow;
 }
 
-fn musicGlow(d: f32) -> f32 { return 0.55 * u_ambientMix() * (1.0 - smoothstep(-6.0 * u_dpr(), 20.0 * u_dpr(), d)); }
+fn musicGlow(d: f32) -> f32 {
+    // Feather gently across the draw's outer pad (23 px on the dock, 34 px on cards) with an exponential-quadratic tail.
+    let reach = max(cu.pad.x - 1.5 * u_dpr(), 18.0 * u_dpr());
+    let u = clamp(max(d, 0.0) / reach, 0.0, 1.0);
+    let falloff = (1.0 - u) * (1.0 - u) * exp(-2.8 * u);
+    return 0.46 * u_ambientMix() * falloff;
+}
 
 @fragment
 fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let uv_gl = vec2f(v.uv.x, 1.0 - v.uv.y);
     let dpr = u_dpr();
     let half_size = cu.size * 0.5;
-    let hp = cu.geo.xy;
+    let hp = max(cu.geo.xy, vec2f(0.5));
     let pill_size = hp * 2.0;
     let p = uv_gl * cu.size - half_size - cu.geo.zw;
     let r = min(u_radius(), min(hp.x, hp.y));
     let d0 = sdShape(p, hp, r);
     let op = cu.fx.x;
     let amb = cu.amb0.rgb;
+    // Match the outer glow to the local left-to-right glass palette so wide menus blend smoothly on every side.
+    let glowU = clamp((p.x + hp.x) / max(pill_size.x, 1.0), 0.0, 1.0);
+    let glowAmb = mix(mix(cu.amb0.rgb, cu.amb1.rgb, smoothstep(0.0, 0.55, glowU)), cu.amb2.rgb, smoothstep(0.45, 1.0, glowU));
     // Near a widget drop the glass turns thick crystal, like the reference: deep lens, wide prism, bright rim.
     let dd = sdRoundedBox(p - cu.blob.xy, vec2f(cu.blob.z + cu.fx.z, cu.blob.z), cu.blob.z);
     let dropW = step(0.001, cu.blob.z) * (1.0 - smoothstep(0.0, 14.0 * dpr, dd));
@@ -258,16 +267,20 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let e = vec2f(1.0, 0.0);
     var n = vec2f(sdShape(p + e.xy, hp, r) - sdShape(p - e.xy, hp, r), sdShape(p + e.yx, hp, r) - sdShape(p - e.yx, hp, r));
     // Tall music crests are steep there: the distance is brought back to pixels, or their edges turn jagged and thin.
-    let steep = max(1.0, 0.5 * length(n));
+    let n_len = length(n);
+    let steep = max(1.0, 0.5 * n_len);
     let d = d0 / steep;
-    n = normalize(n + vec2f(1e-6));
+    n = select(vec2f(0.0, 1.0), n / max(n_len, 1e-6), n_len > 1e-6);
 
     // Outside the anti-aliased capsule edge (alpha == 0): only the drop shadow and the music glow, no glass at all.
     if (d >= 1.0 * dpr) {
         if (cu.fx.y > 0.5) {
             return vec4f(0.0);
         }
-        return op * vec4f(musicGlow(d) * amb, outside(p, hp, r, d, steep));
+        // Softly feather shadow/glow within 4 px of the composite quad boundary so wide glows never hard-clip.
+        let edge_px = min(min(uv_gl.x * cu.size.x, (1.0 - uv_gl.x) * cu.size.x), min(uv_gl.y * cu.size.y, (1.0 - uv_gl.y) * cu.size.y));
+        let edge_fade = smoothstep(0.0, 4.0 * dpr, edge_px);
+        return (op * edge_fade) * vec4f(musicGlow(d) * glowAmb, outside(p, hp, r, d, steep));
     }
 
     let dxc = p.x - cursorX();
@@ -313,8 +326,8 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     col = mix(col, cu.tint.rgb, veil);
     col = mix(col, vec3f(1.0), 0.02 + 0.2 * cu.tint.a);
 
-    // Chosen glass tint sweeping left -> right across the palette.
-    let sweep = mix(mix(cu.amb0.rgb, cu.amb1.rgb, clamp(puv.x * 2.0, 0.0, 1.0)), cu.amb2.rgb, clamp(puv.x * 2.0 - 1.0, 0.0, 1.0));
+    // Chosen glass tint sweeping smoothly left -> right across the palette (no midpoint crease on wide menus).
+    let sweep = mix(mix(cu.amb0.rgb, cu.amb1.rgb, smoothstep(0.0, 0.55, puv.x)), cu.amb2.rgb, smoothstep(0.45, 1.0, puv.x));
     col = mix(col, mix(col * sweep * 1.7, sweep, 0.5), 0.6 * u_tintFill());
 
     // Soft inner ambient shadow, heavier along the bottom.
@@ -335,7 +348,7 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     // Layer 2: thick-glass top lip lit from above.
     col = mix(col, hl, pw(rimF, 1.3) * top * (1.0 - fresnel) * 0.34 * u_rim());
     // Polished sheen over the deformed upper glass.
-    let topY = max(hp.y + 0.6 * wavePx(p.x, hp), 1.0);
+    let topY = max(hp.y + select(0.0, 0.6 * wavePx(p.x, hp), u_edgeDir() > 0.0), 1.0);
     col = mix(col, hl, smoothstep(0.05, 1.0, p.y / topY) * (1.0 - fresnel) * 0.11 * u_rim());
     // Caustic along the bottom inside edge.
     col = mix(col, hl, pw(rimF, 1.6) * bottom * (1.0 - fresnel) * 0.14 * u_rim());
@@ -365,5 +378,5 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     if (d <= -1.0 * dpr) {
         return op * vec4f(bodyCol, 1.0);
     }
-    return op * vec4f(bodyCol * alpha + (1.0 - alpha) * musicGlow(d) * amb, alpha + (1.0 - alpha) * outside(p, hp, r, d, steep));
+    return op * vec4f(bodyCol * alpha + (1.0 - alpha) * musicGlow(d) * glowAmb, alpha + (1.0 - alpha) * outside(p, hp, r, d, steep));
 }

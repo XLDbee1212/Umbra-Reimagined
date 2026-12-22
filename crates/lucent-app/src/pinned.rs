@@ -261,14 +261,17 @@ pub struct Pinned {
     typing: bool,
     /// The closed pill's track buttons (window CSS px): the cursor there keeps it closed, so they can be clicked.
     keys: [f32; 4],
-    /// The track lyrics were last asked for (`lyrics_key`), and whether the closed pill shows a line (wider).
+    /// The track lyrics were last asked for (`lyrics_key`), cached parsed lines, and monotonic position state.
     lyrics_asked: String,
+    lyrics_wait: Option<(String, Instant)>,
+    lyrics_cache: (String, usize, Vec<(i64, String)>),
+    lyric_pos: (String, i64),
     sings: bool,
     /// The line on screen, the one before it and when it changed: the new one comes down from the top.
     lyric_on: String,
     lyric_prev: String,
     lyric_at: Option<Instant>,
-    /// Wheel volume control on the closed dynamic notch pill + live beat for its mini equalizer bars.
+    /// Closed notch wheel volume and mini equalizer beat state.
     notch_vol: crate::widgets::media::Media,
     beat: f32,
     beat_phase: f32,
@@ -358,7 +361,7 @@ impl Pinned {
         }
         let pages = saved.pages.iter().filter_map(|it| Some((it.clone(), widgets::make(&it.widget)?))).collect();
         let pc_battery = lucent_core::win32::power::has_battery();
-        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, padlock: None, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None, notch_vol: Default::default(), beat: 0.0, beat_phase: 0.0 };
+        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, padlock: None, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), lyrics_wait: None, lyrics_cache: Default::default(), lyric_pos: Default::default(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None, notch_vol: Default::default(), beat: 0.0, beat_phase: 0.0 };
         if saved.desk {
             p.save_at = Some(Instant::now() + Duration::from_millis(80));
         }
@@ -587,7 +590,7 @@ impl Pinned {
                 if self.over_game() {
                     return Out::None;
                 }
-                // The open notch: on the File Shelf tab, leave right-clicks alone; on pages, eject the hovered page.
+                // Open notch: right-click ejects the hovered page (ignored on the File Shelf tab).
                 if self.notch {
                     if self.tab != 0 {
                         return Out::None;
@@ -766,23 +769,33 @@ impl Pinned {
         // Lyrics (same LRCLIB lines as the floating player and the wide media tile): the sung line in the closed pill.
         let m = data.get("media:state");
         let mut ask = None;
+        let mut lyrics_soon = false;
         let mut line: Option<(String, f32, f32, Option<i64>)> = None;
+        let playing_now = text(m, "status") == "Playing";
         if style.settings.show_lyrics && !text(m, "title").is_empty() {
             let key = crate::widgets::act::lyrics_key(text(m, "artist"), text(m, "title"));
-            if key != self.lyrics_asked {
+            let dur_ms = crate::widgets::data::num(m, "durationMs").unwrap_or(0.0).round() as i64;
+            lyrics_soon = key != self.lyrics_asked && !crate::widgets::act::lyrics_ready(&mut self.lyrics_wait, &key, dur_ms);
+            if key != self.lyrics_asked && !lyrics_soon {
                 self.lyrics_asked = key.clone();
-                let dur_ms = crate::widgets::data::num(m, "durationMs").unwrap_or(0.0).round() as i64;
+                self.lyric_pos = (key.clone(), 0);
                 ask = Some(Act::Lyrics(text(m, "artist").into(), text(m, "title").into(), text(m, "album").into(), dur_ms, text(m, "sourceApp").into()));
             }
             let ly = data.get("lyrics");
             if ly.get("key").and_then(Value::as_str) == Some(key.as_str()) {
-                let lines: Vec<(i64, String)> = ly.get("lines").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default();
+                let raw_len = ly.get("lines").and_then(Value::as_array).map_or(0, Vec::len);
+                if self.lyrics_cache.0 != key || self.lyrics_cache.1 != raw_len {
+                    let parsed: Vec<(i64, String)> = ly.get("lines").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default();
+                    self.lyrics_cache = (key.clone(), raw_len, parsed);
+                }
+                let lines = &self.lyrics_cache.2;
                 if !lines.is_empty() {
                     use lucent_core::providers::lyrics::{current, progress, sung};
-                    let pos = crate::widgets::media::live_position(m, crate::widgets::media::now_ms());
-                    let i = current(&lines, pos);
+                    let raw_pos = crate::widgets::media::live_position(m, crate::widgets::media::now_ms());
+                    let pos = crate::widgets::media::stabilize_lyric_pos(&mut self.lyric_pos, &key, raw_pos, playing_now, false);
+                    let i = current(lines, pos);
                     let next = lines.get(i.map_or(0, |i| i + 1)).map(|n| n.0 - pos);
-                    line = Some(match i.map(|i| (lines[i].1.clone(), sung(&lines, i, pos), progress(&lines, i, pos))) {
+                    line = Some(match i.map(|i| (lines[i].1.clone(), sung(lines, i, pos), progress(lines, i, pos))) {
                         Some((l, t, p)) if !l.is_empty() => (l, t, p, next),
                         _ => ("♪".into(), 1.0, 1.0, next),
                     });
@@ -827,7 +840,7 @@ impl Pinned {
         let (widget, pages, shelf, notch_vol) = (&mut self.widget, &mut self.pages, &mut self.shelf, &mut self.notch_vol);
         let mut slots: Vec<[f32; 4]> = Vec::new();
         let mut keys = [0.0; 4];
-        // Once shown the track buttons stay across brief track switches, but clear cleanly once no SMTC session is available.
+        // Keep the track buttons across brief track switches, but clear them once no SMTC session exists.
         let has_media = flag(m, "available") && (!text(m, "title").is_empty() || !thumb.is_empty() || self.keys[2] > 0.0);
         if playing && g < 0.2 && !crate::motion::reduced() {
             let src = lucent_core::win32::meter::exe_key(text(m, "sourceApp"));
@@ -874,13 +887,12 @@ impl Pinned {
                     if thumb.is_empty() || !ui.picture(&crate::island::cover_key(&thumb), &thumb, art, true, 6.0) {
                         ui.music_note(art, muted);
                     }
-                    // Clicking the mini album cover toggles play/pause without opening the notch.
                     if ui.clicked(art) {
                         ui.act(Act::Media(MediaCommand::TogglePlayPause));
                     }
                     notch_vol.wheel(ui, r, m);
                     if playing {
-                        // Live 3-bar mini equalizer reacting to the audio meter (falls back to gentle motion when meter is idle).
+                        // Three equalizer bars driven by the audio meter.
                         let energy = if beat > 0.02 { (beat / 1.4).clamp(0.15, 1.0) } else { 0.45 };
                         let phases = [0.0f32, 2.1, 4.2];
                         for (i, ph) in phases.into_iter().enumerate() {
@@ -1050,6 +1062,9 @@ impl Pinned {
         }
         if settings {
             frame.acts.push(crate::widgets::Act::LucentSettings);
+        }
+        if lyrics_soon {
+            frame.wake = Some(frame.wake.map_or(0.08, |w| w.min(0.08)));
         }
         frame.moving |= easing;
         self.sync_keyboard();

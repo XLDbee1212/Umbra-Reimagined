@@ -74,58 +74,76 @@ pub(crate) fn live_position(m: &Value, now: i64) -> i64 {
     let dur = num(m, "durationMs").unwrap_or(0.0) as i64;
     let at = num(m, "positionAt").unwrap_or(0.0) as i64;
     let playing = text(m, "status") == "Playing";
-    let elapsed = if playing && at > 0 { (now - at).max(0) } else { 0 };
-    (num(m, "positionMs").unwrap_or(0.0) as i64 + elapsed).min(dur)
+    let rate = num(m, "playbackRate").filter(|r| r.is_finite() && *r > 0.0).unwrap_or(1.0);
+    let elapsed = if playing && at > 0 { (((now - at).max(0) as f64) * rate).round() as i64 } else { 0 };
+    let pos = (num(m, "positionMs").unwrap_or(0.0) as i64 + elapsed).max(0);
+    if dur > 0 { pos.min(dur) } else { pos }
+}
+
+/// Suppress small backward SMTC timeline jitter (`<= 450 ms`) while playing on the same track so
+/// lyric line transitions never bounce backwards and forwards across a timestamp boundary.
+pub(crate) fn stabilize_lyric_pos(state: &mut (String, i64), track_key: &str, raw_pos: i64, playing: bool, allow_backward: bool) -> i64 {
+    const JITTER_TOLERANCE_MS: i64 = 450;
+    let pos = raw_pos.max(0);
+    if playing && !allow_backward && state.0 == track_key && pos < state.1 && state.1 - pos <= JITTER_TOLERANCE_MS {
+        return state.1;
+    }
+    if state.0 != track_key {
+        state.0.clear();
+        state.0.push_str(track_key);
+    }
+    state.1 = pos;
+    pos
 }
 
 #[derive(Default)]
 pub(crate) struct Media {
-    /// A seek the player has not reported back yet: (target ms, when, the report it answered).
-    held: Option<(i64, Instant, i64)>,
+    /// A seek the player has not reported back yet: (target ms, when, reported pos, reported at).
+    held: Option<(i64, Instant, i64, i64)>,
     last_wheel: Option<Instant>,
     /// The source app's volume after the last wheel notch, and the badge's deadline.
     app_volume: Option<(u32, Pending)>,
     badge_until: Option<Instant>,
-    /// The track lyrics were last asked for (`lyrics_key`).
+    /// The track lyrics were last asked for (`lyrics_key`), and a brief wait for `durationMs` on track switch.
     asked: String,
-    /// Cached parsed synced lyrics for the active key so frames don't re-parse JSON 60x/s.
+    asked_wait: Option<(String, Instant)>,
     lyrics_cache: (String, usize, Vec<(i64, String)>),
-    /// Expanded synced-lyrics drawer in the media flyout.
+    lyric_pos: (String, i64),
     show_lyrics_drawer: bool,
-    /// Last active lyric index scrolled into view in the flyout drawer.
     last_lyric_idx: Option<usize>,
-    /// Current and outgoing cover thumbnails for smooth crossfade transitions.
     cur_thumb: String,
-    prev_thumb: Option<(String, Instant)>,
+    cur_thumb_key: String,
+    prev_thumb: Option<(String, String, Instant)>,
 }
 
 impl Media {
-    fn cover_key_str(thumb: &str) -> String {
-        hash_key("cover", thumb)
-    }
-
-    fn sync_thumb(&mut self, thumb: &str) {
+    fn sync_thumb(&mut self, thumb: &str, key_fn: &impl Fn(&str) -> String) {
         if thumb != self.cur_thumb {
             if !self.cur_thumb.is_empty() && !thumb.is_empty() {
-                self.prev_thumb = Some((std::mem::take(&mut self.cur_thumb), Instant::now()));
+                let prev = std::mem::take(&mut self.cur_thumb);
+                let prev_key = std::mem::take(&mut self.cur_thumb_key);
+                self.prev_thumb = Some((prev_key, prev, Instant::now()));
             }
             self.cur_thumb = thumb.to_string();
+            self.cur_thumb_key = if thumb.is_empty() { String::new() } else { key_fn(thumb) };
+        } else if self.cur_thumb_key.is_empty() && !thumb.is_empty() {
+            self.cur_thumb_key = key_fn(thumb);
         }
     }
 
-    /// Paint the album cover with a smooth 300 ms GPU crossfade when switching tracks.
-    fn paint_cover(&mut self, ui: &mut Ui, r: [f32; 4], radius: f32, thumb: &str, key_fn: fn(&str) -> String) -> bool {
-        self.sync_thumb(thumb);
+    /// Album cover with a 300 ms crossfade on track change.
+    fn paint_cover(&mut self, ui: &mut Ui, r: [f32; 4], radius: f32, thumb: &str, key_fn: impl Fn(&str) -> String) -> bool {
+        self.sync_thumb(thumb, &key_fn);
         if thumb.is_empty() {
             return false;
         }
-        let ok = ui.picture(&key_fn(thumb), thumb, r, true, radius);
+        let ok = ui.picture(&self.cur_thumb_key, thumb, r, true, radius);
         if ok {
-            if let Some((prev, at)) = self.prev_thumb.clone() {
+            if let Some((prev_key, prev, at)) = self.prev_thumb.clone() {
                 let t = at.elapsed().as_secs_f32() / 0.30;
                 if t < 1.0 && !crate::motion::reduced() {
                     let fade = (1.0 - t).powi(2);
-                    ui.picture_alpha(&key_fn(&prev), &prev, r, true, radius, fade);
+                    ui.picture_alpha(&prev_key, &prev, r, true, radius, fade);
                     ui.moving = true;
                 } else {
                     self.prev_thumb = None;
@@ -135,14 +153,23 @@ impl Media {
         ok
     }
 
-    /// Ensure synced lyrics are requested for `m` and cached for zero-allocation reads per frame.
+    /// Request synced lyrics for `m` once per track and cache the parsed lines.
     fn sync_lyrics(&mut self, ui: &mut Ui, m: &Value) -> bool {
         let key = lyrics_key(text(m, "artist"), text(m, "title"));
         if key != self.asked {
-            self.asked = key.clone();
-            self.last_lyric_idx = None;
             let dur_ms = num(m, "durationMs").unwrap_or(0.0).round() as i64;
-            ui.act(Act::Lyrics(text(m, "artist").into(), text(m, "title").into(), text(m, "album").into(), dur_ms, text(m, "sourceApp").into()));
+            // MediaProperties often arrives ahead of TimelineProperties; wait briefly for `durationMs` so LRCLIB picks the matching cut.
+            let ready = super::act::lyrics_ready(&mut self.asked_wait, &key, dur_ms);
+            if !ready {
+                ui.wake_in(0.08);
+            }
+            if ready {
+                self.asked = key.clone();
+                self.last_lyric_idx = None;
+                self.lyric_pos = (key.clone(), 0);
+                self.held = None;
+                ui.act(Act::Lyrics(text(m, "artist").into(), text(m, "title").into(), text(m, "album").into(), dur_ms, text(m, "sourceApp").into()));
+            }
         }
         let ly = ui.cx.data.get("lyrics");
         if ly.get("key").and_then(Value::as_str) != Some(key.as_str()) {
@@ -158,12 +185,16 @@ impl Media {
 
     fn position(&mut self, m: &Value) -> i64 {
         let now = now_ms();
-        let reported = num(m, "positionAt").unwrap_or(0.0) as i64;
+        let rep_pos = num(m, "positionMs").unwrap_or(0.0) as i64;
+        let rep_at = num(m, "positionAt").unwrap_or(0.0) as i64;
         let playing = text(m, "status") == "Playing";
         let dur = num(m, "durationMs").unwrap_or(0.0) as i64;
+        let rate = num(m, "playbackRate").filter(|r| r.is_finite() && *r > 0.0).unwrap_or(1.0);
         match self.held {
-            Some((ms, at, rep)) if rep == reported && at.elapsed().as_millis() < 2500 => {
-                (ms + if playing { at.elapsed().as_millis() as i64 } else { 0 }).min(dur)
+            Some((ms, at, hp, ha)) if hp == rep_pos && ha == rep_at && at.elapsed().as_millis() < 2500 => {
+                let elapsed = if playing { (at.elapsed().as_secs_f64() * 1000.0 * rate).round() as i64 } else { 0 };
+                let pos = (ms + elapsed).max(0);
+                if dur > 0 { pos.min(dur) } else { pos }
             }
             _ => {
                 self.held = None;
@@ -192,7 +223,7 @@ impl Media {
                 ui.moving = true;
             } else {
                 let target = (frac as f64 * dur as f64) as i64;
-                self.held = Some((target, Instant::now(), num(m, "positionAt").unwrap_or(0.0) as i64));
+                self.held = Some((target, Instant::now(), num(m, "positionMs").unwrap_or(0.0) as i64, num(m, "positionAt").unwrap_or(0.0) as i64));
                 ui.act(Act::Seek(target));
             }
         }
@@ -495,13 +526,13 @@ impl DockWidget for Media {
         // Card first (the click lands on it unless a control took it).
         let card_click = ui.card(r, true);
         let backdrop = ui.backdrop_cover && !thumb.is_empty();
-        let on_cover = backdrop || (full && self.paint_cover(ui, r, cx.card_radius, thumb, Self::cover_key_str));
+        let on_cover = backdrop || (full && self.paint_cover(ui, r, cx.card_radius, thumb, |s| hash_key("cover", s)));
         if on_cover && !backdrop {
             // `.lb-cover-scrim`: keeps white text readable over any cover.
             ui.quad(Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]).radius(cx.card_radius).ramp(1.0, [0.0, 0.55, 1.0], [[0.0, 0.0, 0.0, 0.62], [0.0, 0.0, 0.0, 0.42], [0.0, 0.0, 0.0, 0.3]]));
         } else {
             ui.quad(Quad::new(art[0], art[1], art[2], art[3], cx.theme.card_hover).radius(inner_radius));
-            if !self.paint_cover(ui, art, inner_radius, thumb, Self::cover_key_str) {
+            if !self.paint_cover(ui, art, inner_radius, thumb, |s| hash_key("cover", s)) {
                 ui.music_note(art, text_c);
             }
         }
@@ -530,51 +561,55 @@ impl DockWidget for Media {
         // A wide tile shows the sung line in place of the artist (same LRCLIB lines as the floating player).
         let mut line = None;
         if (full || ui.dock_lyric.is_some()) && cx.settings.show_lyrics && self.sync_lyrics(ui, m) {
-            let pos = self.position(m);
+            let raw_pos = self.position(m);
+            let playing = text(m, "status") == "Playing";
+            let pos = stabilize_lyric_pos(&mut self.lyric_pos, &self.lyrics_cache.0, raw_pos, playing, self.held.is_some());
             let lines = &self.lyrics_cache.2;
             let i = lucent_core::providers::lyrics::current(lines, pos);
             let next = lines.get(i.map_or(0, |i| i + 1)).map(|n| n.0);
-            let playing = text(m, "status") == "Playing";
             if let (Some(n), true) = (next, playing) {
-                ui.wake_in(((n - pos).max(30) as f32) / 1000.0);
+                ui.wake_in(((n - pos).max(1) as f32) / 1000.0);
             }
             // The line lit whole once it starts; a line wider than the tile scrolls over its time (`progress`).
-            let t = i.map_or(0.0, |i| lucent_core::providers::lyrics::sung(lines, i, pos));
             let p = i.map_or(0.0, |i| lucent_core::providers::lyrics::progress(lines, i, pos));
             let sung_line = i.map(|i| lines[i].1.clone()).filter(|t| !t.trim().is_empty());
-            if let Some(slot) = &mut ui.dock_lyric {
-                if let Some(l) = sung_line {
+            if ui.dock_lyric.is_some() {
+                let lyric_font = cx.size.font.clamp(12.0, 18.0);
+                let dock_entry = if let Some(l) = sung_line {
+                    let dur_ms = num(m, "durationMs").unwrap_or(0.0) as i64;
                     let dock_p = i.map_or(p, |idx| {
-                        let start = lines[idx].0;
-                        let raw_dur = lines.get(idx + 1).map_or(4000, |n| (n.0 - start).max(1));
-                        // Cap long post-line instrumental pauses so slow songs still sweep at a natural singing pace.
-                        let cap_ms = (3200 + (l.chars().count() as i64) * 130).clamp(3200, 7500);
-                        let eff_dur = raw_dur.min(cap_ms).max(1);
-                        ((pos - start) as f32 / eff_dur as f32).clamp(0.0, 1.0)
+                        lucent_core::providers::lyrics::line_pixel_progress(lines, idx, pos, dur_ms, |t, end| ui.measure_prefix(t, end, lyric_font, 600))
                     });
-                    slot.get_or_insert(super::DockLyric {
-                        center: r[0] + r[2] / 2.0,
-                        text: l,
-                        progress: dock_p,
-                        playing,
-                    });
+                    Some((l, dock_p, playing, false))
                 } else if playing {
-                    // Instrumental intro or break between sung lines: gentle breathing dots when another line is coming up.
+                    // Instrumental gap before the next sung line.
                     let next_non_empty = lines.iter().skip(i.map_or(0, |idx| idx + 1)).find(|(_, s)| !s.trim().is_empty());
-                    if let Some((next_ms, _)) = next_non_empty {
+                    next_non_empty.map(|(next_ms, _)| {
                         let gap_start = i.map_or(0, |idx| lines[idx].0);
                         let span_ms = (next_ms - gap_start).max(1);
                         let gap_p = ((pos - gap_start) as f32 / span_ms as f32).clamp(0.0, 1.0);
+                        ("• • •".into(), gap_p, true, true)
+                    })
+                } else {
+                    None
+                };
+                if let Some((text, progress, playing, dots)) = dock_entry {
+                    if let Some(slot) = &mut ui.dock_lyric {
                         slot.get_or_insert(super::DockLyric {
                             center: r[0] + r[2] / 2.0,
-                            text: "• • •".into(),
-                            progress: gap_p,
-                            playing: true,
+                            text,
+                            progress,
+                            playing,
                         });
+                    }
+                    if dots {
                         ui.wake_in(1.0 / 30.0);
                     }
                 }
             } else {
+                let t = i.map_or(0.0, |idx| {
+                    lucent_core::providers::lyrics::sung_pixel(lines, idx, pos, |t, end| ui.measure_prefix(t, end, small, 700))
+                });
                 if sung_line.is_some() && t < 1.0 && playing {
                     ui.wake_in(1.0 / 60.0);
                 }
@@ -643,7 +678,6 @@ impl DockWidget for Media {
         let (font, small) = (cx.size.font, cx.size.small);
         let mut y = r[1];
 
-        // Multi-session switcher: when multiple SMTC players are running (e.g. Spotify + browser), switch live.
         let sessions = m.get("sessions").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
         if sessions.len() > 1 {
             let shown = sessions.len().min(4);
@@ -651,7 +685,10 @@ impl DockWidget for Media {
             let pill_w = ((r[2] - gap * (shown - 1) as f32) / shown as f32).max(40.0);
             let pill_h = 24.0;
             for (idx, s) in sessions.iter().take(shown).enumerate() {
-                let aumid = text(s, "sourceApp");
+                let aumid = match text(s, "aumid") {
+                    "" => text(s, "sourceApp"),
+                    v => v,
+                };
                 let active = flag(s, "active");
                 let is_playing = text(s, "status") == "Playing";
                 let pr = [ui.at(r, idx as f32 * (pill_w + gap), pill_w), y, pill_w, pill_h];
@@ -690,7 +727,7 @@ impl DockWidget for Media {
         }
         ui.quad(Quad::new(art_x, y, side, side, hover).radius(12.0));
         let thumb = text(m, "thumbnail");
-        if !self.paint_cover(ui, art_r, 12.0, thumb, Self::cover_key_str) {
+        if !self.paint_cover(ui, art_r, 12.0, thumb, |s| hash_key("cover", s)) {
             ui.music_note(art_r, text_c);
         }
         self.wheel(ui, art_r, m);
@@ -746,12 +783,12 @@ impl DockWidget for Media {
         }
         y += 44.0;
 
-        // Interactive click-to-seek synced lyrics drawer.
         if self.show_lyrics_drawer && has_lyrics {
             y += 8.0;
             ui.hairline(r[0], y, r[2]);
             y += 8.0;
-            let pos = self.position(m);
+            let raw_pos = self.position(m);
+            let pos = stabilize_lyric_pos(&mut self.lyric_pos, &self.lyrics_cache.0, raw_pos, playing, self.held.is_some());
             let can_seek = flag(m, "canSeek") && num(m, "durationMs").unwrap_or(0.0) > 0.0;
             let raw_cur = lucent_core::providers::lyrics::current(&self.lyrics_cache.2, pos);
             let visible: Vec<(usize, i64, String)> = self
@@ -802,7 +839,7 @@ impl DockWidget for Media {
                 }
             });
             if let Some(ms) = seek_to {
-                self.held = Some((ms, Instant::now(), num(m, "positionAt").unwrap_or(0.0) as i64));
+                self.held = Some((ms, Instant::now(), num(m, "positionMs").unwrap_or(0.0) as i64, num(m, "positionAt").unwrap_or(0.0) as i64));
                 ui.act(Act::Seek(ms));
             }
             if playing {
@@ -1120,8 +1157,30 @@ mod tests {
         let m = json!({ "status": "Playing", "positionMs": 1000, "positionAt": 10_000, "durationMs": 5000 });
         assert_eq!(live_position(&m, 12_000), 3000);
         assert_eq!(live_position(&m, 99_000), 5000, "capped at the duration");
+        assert_eq!(live_position(&m, 9_500), 1000, "never walks backwards if positionAt is ahead");
         let p = json!({ "status": "Paused", "positionMs": 1000, "positionAt": 10_000, "durationMs": 5000 });
         assert_eq!(live_position(&p, 12_000), 1000);
+        let fast = json!({ "status": "Playing", "positionMs": 1000, "positionAt": 10_000, "durationMs": 10_000, "playbackRate": 1.5 });
+        assert_eq!(live_position(&fast, 12_000), 4000);
+        let unknown_dur = json!({ "status": "Playing", "positionMs": 1000, "positionAt": 10_000, "durationMs": 0 });
+        assert_eq!(live_position(&unknown_dur, 12_000), 3000, "unknown duration does not clamp to 0");
+    }
+
+    #[test]
+    fn stabilize_lyric_pos_clamps_smtc_backward_jitter_without_blocking_seeks() {
+        let mut state = (String::new(), 0i64);
+        assert_eq!(stabilize_lyric_pos(&mut state, "song-a", 15_020, true, false), 15_020);
+        // Small SMTC backward jitter right after a line boundary (e.g. 180 ms) stays clamped.
+        assert_eq!(stabilize_lyric_pos(&mut state, "song-a", 14_840, true, false), 15_020);
+        // Forward progress updates normally.
+        assert_eq!(stabilize_lyric_pos(&mut state, "song-a", 15_300, true, false), 15_300);
+        // Genuine backward seek (> 450 ms) is respected immediately.
+        assert_eq!(stabilize_lyric_pos(&mut state, "song-a", 12_000, true, false), 12_000);
+        // Explicit held scrub or pause allows small backward moves immediately.
+        assert_eq!(stabilize_lyric_pos(&mut state, "song-a", 11_900, true, true), 11_900);
+        assert_eq!(stabilize_lyric_pos(&mut state, "song-a", 11_800, false, false), 11_800);
+        // Track switch resets immediately.
+        assert_eq!(stabilize_lyric_pos(&mut state, "song-b", 500, true, false), 500);
     }
 
     #[test]

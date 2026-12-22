@@ -15,7 +15,8 @@ pub fn trim_own_working_set() -> bool {
 }
 
 /// « Mode jeu »: Windows' efficiency mode for this process (EcoQoS, the leaf in Task Manager), below-normal CPU priority
-/// and very low memory priority (its pages are the first to leave RAM), then the working set emptied. `false` undoes it.
+/// and very low memory priority (its pages are the first to leave RAM). `false` undoes it. The caller empties the working
+/// set once the game has stayed in front: Alt+Tab through one must not page everything out and back in.
 pub fn set_quiet(on: bool) {
     use windows::Win32::System::Threading::{
         BELOW_NORMAL_PRIORITY_CLASS, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL, MEMORY_PRIORITY_VERY_LOW, NORMAL_PRIORITY_CLASS,
@@ -26,17 +27,13 @@ pub fn set_quiet(on: bool) {
         let me = GetCurrentProcess();
         let throttle = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            ControlMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
             StateMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
         };
         let _ = SetProcessInformation(me, ProcessPowerThrottling, &throttle as *const _ as *const _, std::mem::size_of_val(&throttle) as u32);
         let mem = MEMORY_PRIORITY_INFORMATION { MemoryPriority: if on { MEMORY_PRIORITY_VERY_LOW } else { MEMORY_PRIORITY_NORMAL } };
         let _ = SetProcessInformation(me, ProcessMemoryPriority, &mem as *const _ as *const _, std::mem::size_of_val(&mem) as u32);
         let _ = SetPriorityClass(me, if on { BELOW_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS });
-    }
-    if on {
-        trim_own_working_set();
-        trim_child_working_sets();
     }
 }
 
@@ -95,17 +92,23 @@ pub fn trim_child_working_sets() -> usize {
 /// would stutter while its pages fault back). Pages go to the standby list, so nothing is lost.
 /// Returns the physical memory freed in bytes.
 pub fn trim_all_working_sets() -> u64 {
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, IsWindow};
     let avail = || {
         let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
         unsafe { GlobalMemoryStatusEx(&mut m) }.map(|_| m.ullAvailPhys).unwrap_or(0)
     };
     let before = avail();
+    let me = unsafe { GetCurrentProcessId() };
     let mut foreground = 0u32;
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut foreground)) };
+    unsafe {
+        let ext = HWND(super::last_external_foreground() as *mut core::ffi::c_void);
+        let target = if !ext.is_invalid() && IsWindow(Some(ext)).as_bool() { ext } else { GetForegroundWindow() };
+        GetWindowThreadProcessId(target, Some(&mut foreground));
+    }
     for (pid, _) in process_table() {
-        if pid <= 4 || pid == foreground {
+        if pid <= 4 || pid == foreground || pid == me {
             continue;
         }
         unsafe {

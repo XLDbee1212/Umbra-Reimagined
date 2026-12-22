@@ -354,14 +354,46 @@ fn hottest_zone(tenths: &[(String, f64)], kelvin: &[(String, f64)]) -> Option<f6
         .reduce(f64::max)
 }
 
-/// CPU temperature from LibreHardwareMonitor / OpenHardwareMonitor while one runs: desktop Ryzen and most
-/// desktop boards expose no ACPI thermal zone, and their sensors need a kernel driver Lucent does not ship.
-fn sensor_cpu_temp() -> Option<f64> {
-    use windows::Win32::System::Variant::VARIANT;
-    use windows::Win32::System::Wmi::{WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE};
-    use windows::core::BSTR;
-    ["root\\LibreHardwareMonitor", "root\\OpenHardwareMonitor"].iter().find_map(|ns| {
-        let services = super::brightness::wmi_at(ns)?;
+/// CPU temperature from LibreHardwareMonitor / OpenHardwareMonitor while one runs: caches the WMI proxy
+/// and backs off probing when neither namespace exists so desktop PCs don't fire 2 WMI RPCs every 2 s forever.
+struct SensorTemp {
+    services: Option<windows::Win32::System::Wmi::IWbemServices>,
+    next_probe_tick: u64,
+}
+
+impl SensorTemp {
+    fn new() -> Self {
+        Self { services: None, next_probe_tick: 0 }
+    }
+
+    fn sample(&mut self, tick: u64) -> Option<f64> {
+        if let Some(services) = &self.services {
+            if let Some(c) = Self::read(services) {
+                return Some(c);
+            }
+            // Closed since, or no reading any more: look for another one later.
+            self.services = None;
+            self.next_probe_tick = tick.saturating_add(60);
+            return None;
+        }
+        if tick < self.next_probe_tick {
+            return None;
+        }
+        // A namespace outlives its app: only one that gives a reading counts.
+        for ns in ["root\\LibreHardwareMonitor", "root\\OpenHardwareMonitor"] {
+            if let Some((services, c)) = super::brightness::wmi_at(ns).and_then(|s| Self::read(&s).map(|c| (s, c))) {
+                self.services = Some(services);
+                return Some(c);
+            }
+        }
+        self.next_probe_tick = tick.saturating_add(60);
+        None
+    }
+
+    fn read(services: &windows::Win32::System::Wmi::IWbemServices) -> Option<f64> {
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::System::Wmi::{WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE};
+        use windows::core::BSTR;
         let query = BSTR::from("SELECT Identifier, Name, Value FROM Sensor WHERE SensorType = 'Temperature'");
         let rows = unsafe { services.ExecQuery(&BSTR::from("WQL"), &query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, None) }.ok()?;
         let mut sensors = Vec::new();
@@ -381,7 +413,7 @@ fn sensor_cpu_temp() -> Option<f64> {
             }
         }
         cpu_sensor(&sensors)
-    })
+    }
 }
 
 /// The CPU's own reading among (identifier, name, °C): Tctl/Tdie or the package, else its hottest sensor.
@@ -442,7 +474,7 @@ impl Drop for ComMtaGuard {
     }
 }
 
-/// `kind`: "wifi" | "bluetooth". Initialises COM (MTA) for the call and balances `CoUninitialize`.
+/// `kind`: "wifi" | "bluetooth".
 pub fn set_radio(kind: &str, on: bool) -> Result<(), String> {
     let _com = ComMtaGuard::enter();
     let wanted = match kind {
@@ -538,12 +570,12 @@ pub fn start(sink: Sink) {
             let mut connection: (&'static str, Option<String>) = ("disconnected", None);
             let mut disk_cache = (0.0, 0.0);
             let mut pdh: Option<Pdh> = None;
+            let mut sensor_wmi = SensorTemp::new();
             let mut sensor_temp: Option<f64> = None;
             let gpu = gpu_adapter();
             let mut tick: u64 = 0;
             loop {
-                // Sample the existing PDH query *before* rebuilding every 60 ticks so the fresh query
-                // has a full ~1 s interval before its first sample (preventing 1-tick GPU/core dropouts).
+                // Sample before rebuilding every 60 ticks so the fresh query has a full interval before its first read.
                 if pdh.is_none() {
                     pdh = Pdh::open();
                 }
@@ -552,9 +584,9 @@ pub fn start(sink: Sink) {
                     pdh = Pdh::open();
                 }
                 *CORES.lock() = cores;
-                // No thermal zone: ask a running hardware monitor, every other sample (a WMI round trip).
+                // No thermal zone: ask a running hardware monitor, caching the WMI connection with 60 s absent backoff.
                 if temp.is_none() && tick % 2 == 0 {
-                    sensor_temp = sensor_cpu_temp();
+                    sensor_temp = sensor_wmi.sample(tick);
                 }
                 let temp = temp.or(sensor_temp);
                 if tick % 5 == 0 {

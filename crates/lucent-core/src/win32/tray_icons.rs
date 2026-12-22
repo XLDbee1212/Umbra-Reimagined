@@ -58,9 +58,9 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Shell::{ExtractIconExW, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, FindWindowW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongW,
+    ASFW_ANY, AllowSetForegroundWindow, EnumWindows, FindWindowW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, PostMessageW, SW_RESTORE, SW_SHOW, ShowWindow, WM_APP, WM_CLOSE,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_USER, WS_CAPTION, WS_EX_TOOLWINDOW,
+    WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WS_CAPTION, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, GUID, PCWSTR, PWSTR, w};
 
@@ -933,16 +933,29 @@ pub fn tray_click_messages(host: TrayHost, second: bool, x: i32, y: i32) -> Vec<
     let (down, up) = (if second { WM_LBUTTONDBLCLK } else { WM_LBUTTONDOWN } as isize, WM_LBUTTONUP as isize);
     let xy = ((y as u16 as usize) << 16) | x as u16 as usize;
     match host {
-        TrayHost::Qt | TrayHost::Electron | TrayHost::Walk if second => Vec::new(),
+        TrayHost::Qt | TrayHost::Walk if second => Vec::new(),
         TrayHost::WinForms | TrayHost::WpfUi => vec![(WM_USER + 1024, 0, down), (WM_USER + 1024, 0, up)],
         TrayHost::Wpf => vec![(WM_USER, 0, down), (WM_USER, 0, up)],
         // Version 4 reports a left click as NIN_SELECT only (Qt ignores the raw button messages there).
         TrayHost::Qt => vec![(WM_APP + 101, xy, NIN_SELECT as isize)],
-        // shortcut: 3 = the first Tray an Electron app creates (ids start at 2 + 1); an app that rebuilt its icon has a
-        // later id, the click is then ignored and open_target falls through to relaunching the exe.
-        TrayHost::Electron => vec![(WM_APP + 1, 3, down)],
+        // 3 = the first Tray an Electron app creates (ids start at 2 + 1).
+        TrayHost::Electron => vec![(WM_APP + 1, 3, down), (WM_APP + 1, 3, up)],
         TrayHost::Walk => vec![(WM_USER + 3, xy, NIN_SELECT as isize)],
         TrayHost::HNotify => vec![(WM_USER, xy, down), (WM_USER, xy, up)],
+    }
+}
+
+/// Messages (msg, wParam, lParam) of one right click on a known framework host window, cursor at `x`, `y`.
+pub fn tray_right_click_messages(host: TrayHost, x: i32, y: i32) -> Vec<(u32, usize, isize)> {
+    let (down, up, ctx) = (WM_RBUTTONDOWN as isize, WM_RBUTTONUP as isize, WM_CONTEXTMENU as isize);
+    let xy = ((y as u16 as usize) << 16) | x as u16 as usize;
+    match host {
+        TrayHost::WinForms | TrayHost::WpfUi => vec![(WM_USER + 1024, 0, down), (WM_USER + 1024, 0, up)],
+        TrayHost::Wpf => vec![(WM_USER, 0, down), (WM_USER, 0, up)],
+        TrayHost::Qt => vec![(WM_APP + 101, xy, down), (WM_APP + 101, xy, up), (WM_APP + 101, xy, ctx)],
+        TrayHost::Electron => vec![(WM_APP + 1, 3, down), (WM_APP + 1, 3, up)],
+        TrayHost::Walk => vec![(WM_USER + 3, xy, down), (WM_USER + 3, xy, up), (WM_USER + 3, xy, ctx)],
+        TrayHost::HNotify => vec![(WM_USER, xy, down), (WM_USER, xy, up), (WM_USER, xy, ctx)],
     }
 }
 
@@ -955,11 +968,7 @@ fn host_rank(host: TrayHost) -> u8 {
     }
 }
 
-/// Post a left click to the app's tray icon host, as the shell would: `AllowSetForegroundWindow` first so the app may
-/// raise its window, `PostMessageW` only (a hung app never blocks Lucent). False when no known host exists or Windows
-/// refused the post (an elevated app: UIPI), and when nothing of the app showed within `CLICK_ANSWER` (wrong host
-/// guessed): the caller then tries its next way. An app that opens on a double click only gets its second half first.
-fn post_tray_click(pids: &HashSet<u32>, exe_lower: &str) -> bool {
+fn find_tray_host_window(pids: &HashSet<u32>) -> Option<(HWND, u32, TrayHost)> {
     struct Ctx<'a> {
         pids: &'a HashSet<u32>,
         found: Option<(HWND, u32, TrayHost)>,
@@ -985,17 +994,41 @@ fn post_tray_click(pids: &HashSet<u32>, exe_lower: &str) -> bool {
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
     }
-    let Some((hwnd, pid, host)) = ctx.found else { return false };
+    ctx.found
+}
+
+/// Post a left click to the app's tray icon host, as the shell would: `AllowSetForegroundWindow` first so the app may
+/// raise its window, `PostMessageW` only (a hung app never blocks Lucent). False when no known host exists or Windows
+/// refused the post (an elevated app: UIPI), and when nothing of the app showed within `CLICK_ANSWER` (wrong host
+/// guessed): the caller then tries its next way. An app that opens on a double click only gets its second half first.
+fn post_tray_click(pids: &HashSet<u32>, exe_lower: &str) -> bool {
+    let Some((hwnd, pid, host)) = find_tray_host_window(pids) else { return false };
     let post = |second: bool| {
         let mut cursor = POINT::default();
+        super::win_key::may_take_foreground();
         unsafe {
             let _ = GetCursorPos(&mut cursor);
             let _ = AllowSetForegroundWindow(pid);
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
         let messages = tray_click_messages(host, second, cursor.x, cursor.y);
         !messages.is_empty() && messages.into_iter().all(|(msg, w, l)| unsafe { PostMessageW(Some(hwnd), msg, WPARAM(w), LPARAM(l)) }.is_ok())
     };
     answered(pids, exe_lower, || post(false)) || answered(pids, exe_lower, || post(true))
+}
+
+/// Post a right click to a known framework tray host window when `tray_host` never observed the icon.
+fn post_tray_right_click(pids: &HashSet<u32>) -> bool {
+    let Some((hwnd, pid, host)) = find_tray_host_window(pids) else { return false };
+    let mut cursor = POINT::default();
+    super::win_key::may_take_foreground();
+    unsafe {
+        let _ = GetCursorPos(&mut cursor);
+        let _ = AllowSetForegroundWindow(pid);
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    let messages = tray_right_click_messages(host, cursor.x, cursor.y);
+    !messages.is_empty() && messages.into_iter().all(|(msg, w, l)| unsafe { PostMessageW(Some(hwnd), msg, WPARAM(w), LPARAM(l)) }.is_ok())
 }
 
 /// Run `post` (a posted click) and wait for the app to react: a window (panel, menu) of it appears, or its tray icon
@@ -1039,6 +1072,14 @@ fn open_target(id: &str, t: &Target) -> Result<Outcome, String> {
         return Ok(Outcome::Focused);
     }
     let lower = t.exe.to_ascii_lowercase();
+    // Missed by the host (started before Lucent and not asked yet): asked now, its answer gives the real click.
+    if !tray_host::clickable_id(id) && !tray_host::clickable(&lower) {
+        tray_host::ask_now(&t.pids);
+        let start = Instant::now();
+        while !tray_host::clickable_id(id) && !tray_host::clickable(&lower) && start.elapsed() < Duration::from_millis(600) {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
     let click_id = tray_host::clickable_id(id);
     let clickable = click_id || tray_host::clickable(&lower);
     let send_click = |kind: Click| -> bool {
@@ -1073,8 +1114,13 @@ fn open_target(id: &str, t: &Target) -> Result<Outcome, String> {
     if clickable && answered(&t.pids, &lower, || send_click(Click::Double)) {
         return Ok(Outcome::Invoked);
     }
-    // What a report needs to say why (#92): never reached when the click worked.
-    super::exit_log(&format!("tray: {} did not answer a click (known to the host: {clickable}, invoked: {invoked})", lower.rsplit('\\').next().unwrap_or_default()));
+    let file = lower.rsplit('\\').next().unwrap_or_default().to_string();
+    // A notifier whose window is another program (Windows Security, NVIDIA app, Focusrite Control: #92): open that one.
+    if let Some(target) = companion(&file, &t.candidates, &super::app_search::all()) {
+        if apps_enum::shell_open(&target, None).is_ok() {
+            return Ok(Outcome::Launched);
+        }
+    }
     // Packaged apps (WindowsApps, e.g. Store Spotify) cannot be launched from their image path; activate by AUMID.
     let packaged = lower.contains("\\windowsapps\\");
     if packaged {
@@ -1092,7 +1138,38 @@ fn open_target(id: &str, t: &Target) -> Result<Outcome, String> {
         bring_to_front(&w);
         return Ok(Outcome::Shown);
     }
+    // What a report needs to say why (#92): only when nothing opened, not when a fallback above did.
+    super::exit_log(&format!("tray: {file} did not answer a click (known to the host: {clickable}, invoked: {invoked})"));
     Err("this app has no window to open".into())
+}
+
+/// Tray programs that only notify for another app, and that app (its Start menu name, or a URI).
+const COMPANIONS: &[(&str, &[&str])] = &[
+    ("securityhealthsystray.exe", &["windowsdefender:"]),
+    ("nvcontainer.exe", &["NVIDIA app"]),
+    ("nvdisplay.container.exe", &["NVIDIA Control Panel", "NVIDIA app"]),
+    ("focusrite notifier.exe", &["Focusrite Control 2", "Focusrite Control"]),
+];
+
+/// What to open for a tray icon whose program answered no click: its known companion, else the installed app whose
+/// name the icon starts with (« Windows Security notification icon » -> « Windows Security »). Pure.
+fn companion(exe_file: &str, candidates: &[String], apps: &[super::app_search::AppHit]) -> Option<String> {
+    use super::app_search::fold;
+    let by_name = |name: &str| apps.iter().find(|a| fold(&a.name) == fold(name)).map(|a| a.path.clone());
+    if let Some((_, names)) = COMPANIONS.iter().find(|(f, _)| *f == exe_file) {
+        if let Some(t) = names.iter().find_map(|n| if n.ends_with(':') { Some(n.to_string()) } else { by_name(n) }) {
+            return Some(t);
+        }
+    }
+    let own = |a: &super::app_search::AppHit| fold(&a.path).ends_with(&format!("\\{exe_file}"));
+    apps.iter()
+        .filter(|a| a.name.chars().count() >= 6 && !own(a))
+        .filter(|a| {
+            let n = fold(&a.name);
+            candidates.iter().map(|c| fold(c)).any(|c| c == n || c.strip_prefix(n.as_str()).is_some_and(|rest| rest.starts_with(' ')))
+        })
+        .max_by_key(|a| a.name.len())
+        .map(|a| a.path.clone())
 }
 
 fn is_alive(pid: u32) -> bool {
@@ -1179,21 +1256,33 @@ pub fn act(id: &str, action: Action) -> Result<Outcome, String> {
         return Err("lucent's own entry is handled by the dock".into());
     }
     let exe = target.exe.to_ascii_lowercase();
-    let clickable = tray_host::clickable_id(id) || tray_host::clickable(&exe);
+    let mut clickable = tray_host::clickable_id(id) || tray_host::clickable(&exe);
+    // A plain click is left to `open_target`: it raises an open window at once and asks the app itself otherwise.
+    if !clickable && matches!(action, Action::DoubleClick | Action::Menu) {
+        tray_host::ask_now(&target.pids);
+        let start = Instant::now();
+        while !tray_host::clickable_id(id) && !tray_host::clickable(&exe) && start.elapsed() < Duration::from_millis(450) {
+            std::thread::sleep(Duration::from_millis(35));
+        }
+        clickable = tray_host::clickable_id(id) || tray_host::clickable(&exe);
+    }
     match action {
         Action::Open | Action::Settings => open_target(id, &target),
         Action::Click if !clickable => open_target(id, &target),
-        Action::Click | Action::DoubleClick | Action::Menu => {
-            let click = match action {
-                Action::Click => Click::Left,
-                Action::DoubleClick => Click::Double,
-                _ => Click::Right,
-            };
-            // Route to the exact `(hwnd, uid)` / GUID first when known, then fall back to exe lookup.
+        Action::Click | Action::DoubleClick => {
+            let click = if matches!(action, Action::DoubleClick) { Click::Double } else { Click::Left };
+            // Route to the exact `(hwnd, uid)` / GUID first when known, then fall back to exe lookup, then open_target.
             if tray_host::click_by_id(id, click) || tray_host::click(&exe, click) {
                 Ok(Outcome::Invoked)
             } else {
-                Err("this app does not answer clicks on its icon".into())
+                open_target(id, &target)
+            }
+        }
+        Action::Menu => {
+            if (clickable && (tray_host::click_by_id(id, Click::Right) || tray_host::click(&exe, Click::Right))) || post_tray_right_click(&target.pids) {
+                Ok(Outcome::Invoked)
+            } else {
+                Err("this app does not answer right-clicks on its icon".into())
             }
         }
         Action::Quit => {
@@ -1286,7 +1375,9 @@ mod tests {
         assert_eq!(tray_click_messages(TrayHost::Wpf, false, 10, 20), vec![(0x400, 0, 0x201), (0x400, 0, 0x202)]);
         // Version 4: NIN_SELECT with icon id 0 in the high word, the cursor in wParam (negative x on a left screen).
         assert_eq!(tray_click_messages(TrayHost::Qt, false, -5, 20), vec![(0x8065, (20 << 16) | 0xFFFB, 0x400)]);
-        assert_eq!(tray_click_messages(TrayHost::Electron, false, 10, 20), vec![(0x8001, 3, 0x201)]);
+        assert_eq!(tray_click_messages(TrayHost::Electron, false, 10, 20), vec![(0x8001, 3, 0x201), (0x8001, 3, 0x202)]);
+        assert_eq!(tray_right_click_messages(TrayHost::Electron, 10, 20), vec![(0x8001, 3, 0x204), (0x8001, 3, 0x205)]);
+        assert_eq!(tray_right_click_messages(TrayHost::Qt, 10, 20).last(), Some(&(0x8065, (20 << 16) | 10, 0x7B)));
         assert_eq!(tray_click_messages(TrayHost::Walk, false, 10, 20), vec![(0x403, (20 << 16) | 10, 0x400)]);
         assert_eq!(tray_click_messages(TrayHost::HNotify, false, 10, 20), vec![(0x400, (20 << 16) | 10, 0x201), (0x400, (20 << 16) | 10, 0x202)]);
     }

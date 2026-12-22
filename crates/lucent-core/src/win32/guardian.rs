@@ -19,7 +19,7 @@ use super::taskbar;
 
 pub const GUARDIAN_FLAG: &str = "--lucent-guardian";
 
-/// Launch the guardian for the current process (at most once per process). Failure is logged, never fatal.
+/// Launch the guardian once for this process. Failure is logged, never fatal.
 pub fn spawn() {
     static SPAWNED: Once = Once::new();
     SPAWNED.call_once(|| {
@@ -76,7 +76,7 @@ pub const TAURI_MUTEX: &str = r"Global\WinGlassSingleInstanceMutex";
 /// lucent-obsidian's own mutex: one native dock per session. Former name kept, so it never runs beside an old copy.
 pub const OPTIMIZED_MUTEX: &str = r"Local\LucentOptimizedSingleInstance";
 
-/// Keeps the named mutex handle alive for the lifetime of the guard and releases it cleanly on drop.
+/// Keeps the named mutex alive until dropped.
 pub struct SingleInstanceGuard(HANDLE);
 
 impl Drop for SingleInstanceGuard {

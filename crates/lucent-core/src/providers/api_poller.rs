@@ -1393,12 +1393,10 @@ async fn refresh_impl(app: &HostRef, id: &str, manual: bool) -> ProviderResult {
         }
     } else {
         let ctx = Ctx { app: app.clone(), settings };
-        let fetched = if ai {
-            tokio::time::timeout(Duration::from_secs(45), fetch_one(&ctx, id))
-                .await.unwrap_or_else(|_| Err("quota timeout".into()))
-        } else {
-            fetch_one(&ctx, id).await
-        };
+        let timeout_secs = if ai { 45 } else { 60 };
+        let fetched = tokio::time::timeout(Duration::from_secs(timeout_secs), fetch_one(&ctx, id))
+            .await
+            .unwrap_or_else(|_| Err(if ai { "quota timeout".into() } else { "request timeout".into() }));
         match fetched {
             Ok(Outcome::Data(data)) => ProviderResult::new(id, "ok", Some(data), None),
             Ok(Outcome::Unconfigured(hint)) => ProviderResult::new(id, "unconfigured", None, Some(hint)),
@@ -1433,22 +1431,29 @@ pub async fn refresh_all(app: &HostRef) {
 /// The poll loop: every provider now, then each `pollMinutes` (weather every 30 min). Runs forever on the caller's
 /// Tokio runtime (Tauri's async runtime, or the native app's own).
 pub async fn run(app: HostRef) {
-    {
-        let mut minute: u64 = 0;
-        refresh_all(&app).await;
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            minute += 1;
-            let (poll, simulation) = {
-                let s = app.settings();
-                (s.providers.poll_minutes.max(1) as u64, s.simulation)
-            };
-            // Simulation refreshes every minute so drifting values exercise the automations.
-            if simulation || minute % poll == 0 {
-                refresh_all(&app).await;
-            } else if minute % 30 == 0 {
-                refresh(&app, "weather").await;
-            }
+    let mut last_all = chrono::Utc::now();
+    let mut last_weather = last_all;
+    refresh_all(&app).await;
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let now = chrono::Utc::now();
+        let (poll, simulation) = {
+            let s = app.settings();
+            (s.providers.poll_minutes.max(1) as i64, s.simulation)
+        };
+        // Wall-clock elapsed time so waking from a multi-hour sleep refreshes immediately instead of staying stale.
+        // The clock can also be set back (NTP, a dual boot): due as well, or nothing refreshes until it catches up.
+        let due = |last: chrono::DateTime<chrono::Utc>, every: i64| {
+            let minutes = now.signed_duration_since(last).num_minutes();
+            minutes < 0 || minutes >= every
+        };
+        if simulation || due(last_all, poll) {
+            last_all = now;
+            last_weather = now;
+            refresh_all(&app).await;
+        } else if due(last_weather, 30) {
+            last_weather = now;
+            refresh(&app, "weather").await;
         }
     }
 }

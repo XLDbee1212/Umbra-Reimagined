@@ -96,7 +96,7 @@ impl DockWidget for Volume {
         let lines = ui.wheel(r);
         if lines != 0.0 && available {
             let step = wheel_step(lines, &mut self.last_wheel, ui.cx.settings.volume_step);
-            // Scrolling down while muted keeps mute engaged (`audio::step` preserves mute on negative delta).
+            // Scrolling down while muted stays muted (`audio::step` keeps mute on negative delta).
             if !muted || step > 0 {
                 let v = (shown + step as f64).clamp(0.0, 100.0);
                 self.pending = Some(Pending { value: v, at: Instant::now() });

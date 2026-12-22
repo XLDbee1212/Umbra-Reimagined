@@ -100,7 +100,8 @@ fn fs_ui(v: VsOut) -> @location(0) vec4f {
     // 1.5 device px: a 1 px ramp still read as steps on the bar's round corners.
     let px = max(fwidth(d), 1e-4) * 1.5;
     let d_grad = vec2f(dpdx(d), dpdy(d));
-    let cover = select(clamp(0.5 - d / px, 0.0, 1.0), 1.0 - smoothstep(-soft, soft, d), soft > 0.0);
+    let safe_soft = max(soft, 1e-4);
+    let cover = select(clamp(0.5 - d / px, 0.0, 1.0), 1.0 - smoothstep(-safe_soft, safe_soft, d), soft > 0.0);
 
     let n = v.local / max(size, vec2f(1.0));
     let t = select(select(n.y, n.x, v.stops.x > 0.5), 0.5 * (n.x + n.y), v.stops.x > 1.5);
@@ -113,7 +114,7 @@ fn fs_ui(v: VsOut) -> @location(0) vec4f {
         let dist = length(delta) / max(v.stops.w, 0.001);
         let pool = 1.0 - smoothstep(0.0, 1.0, dist);
         let face_a = v.fill0.a * pool * pool;
-        // Use the squircle SDF gradient computed in uniform control flow for an exact rim normal.
+        // Exact rim normal from the SDF gradient above.
         let normal = d_grad / max(length(d_grad), 1e-4);
         let cursor_dir = (v.stops.yz - vec2f(0.5)) * size / max(size.y, 1.0);
         let light_vec = cursor_dir + vec2f(-0.15, -0.30);
@@ -145,14 +146,17 @@ fn fs_ui(v: VsOut) -> @location(0) vec4f {
 
     // Both textures sampled in uniform control flow (mip selection needs the derivatives), then picked.
     let inset = v.tex.z;
-    let q = (v.local - inset) / max(size - 2.0 * inset, vec2f(1.0));
-    let tuv = mix(v.uv.xy, v.uv.zw, q);
+    let inner_size = max(size - 2.0 * inset, vec2f(1.0));
+    let q = (v.local - inset) / inner_size;
+    let tuv = mix(v.uv.xy, v.uv.zw, clamp(q, vec2f(0.0), vec2f(1.0)));
     // tex.x = 1 + sharpening (`ICON_SHARPEN`) for an icon.
     let icon = textureSampleBias(t_icons, s_ui, tuv, i32(v.tex.y + 0.5), clamp(1.0 - v.tex.x, -0.5, 0.0));
     let media = textureSample(t_media, s_ui, tuv);
     // tex.x = 3 + mip bias: a blurred picture (the mini player's backdrop).
     let picture = textureSampleBias(t_pictures, s_ui, tuv, i32(v.tex.y + 0.5), max(v.tex.x - 3.0, 0.0));
-    let inside = step(0.0, q.x) * step(q.x, 1.0) * step(0.0, q.y) * step(q.y, 1.0);
+    // Smoothly AA inset texture bounds when inset > 0; when inset == 0 the quad's SDF `cover` already handles outer AA.
+    let inset_d = max(max(inset - v.local.x, v.local.x - (size.x - inset)), max(inset - v.local.y, v.local.y - (size.y - inset)));
+    let inside = select(1.0, clamp(0.5 - inset_d / px, 0.0, 1.0), inset > 0.0);
     let texel = select(select(picture, media, v.tex.x < 2.5), icon, v.tex.x < 1.5) * inside * step(0.5, v.tex.x);
     if v.tex.w > 0.5 {
         // Mask: the icon's coverage in the fill colour, nothing under it.

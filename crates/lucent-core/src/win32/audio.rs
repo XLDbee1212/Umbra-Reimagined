@@ -259,8 +259,7 @@ struct VolumeCallback;
 
 impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
     fn OnNotify(&self, data: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
-        // Runs on a Core Audio thread: mutate LATEST in-place under one lock so concurrent
-        // startup or device rebinds are never clobbered with a stale AudioState snapshot.
+        // Runs on a Core Audio thread: update LATEST in place so concurrent device rebinds are not clobbered.
         if let Some(data) = unsafe { data.as_ref() } {
             let volume = scalar_to_percent(data.fMasterVolume);
             let muted = data.bMuted.as_bool();

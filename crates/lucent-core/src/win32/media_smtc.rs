@@ -126,6 +126,9 @@ pub struct MediaState {
     pub position_ms: i64,
     pub position_at: i64,
     pub can_seek: bool,
+    /// Playback speed multiplier when not 1.0; omitted at normal speed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_rate: Option<f64>,
     /// All active SMTC sessions for the multi-session switcher (empty when 0–1 sessions).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<MediaSessionInfo>,
@@ -260,6 +263,182 @@ pub fn resolve_metadata(
     match held {
         Some((t, a, al)) => (t.to_string(), a.to_string(), al.to_string()),
         None => (String::new(), artist.to_string(), album.to_string()),
+    }
+}
+
+/// Raw SMTC timeline fields in milliseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RawTimeline {
+    pub duration_ms: i64,
+    pub position_ms: i64,
+    pub updated_ms: i64,
+}
+
+/// Anchors SMTC timeline snapshots across pause/resume, track changes, rate changes, and missing `LastUpdatedTime`.
+#[derive(Debug, Clone, Default)]
+pub struct TimelineTracker {
+    track_key: String,
+    status: Status,
+    rate: f64,
+    raw_dur_ms: i64,
+    raw_pos_ms: i64,
+    raw_updated_ms: i64,
+    anchor_pos_ms: i64,
+    anchor_at_ms: i64,
+    waiting_fresh: bool,
+    /// When the timeline last started over under the same track: the next track's, ahead of its name.
+    restarted_at: Option<i64>,
+    initialized: bool,
+}
+
+/// `app|title|artist` keys of one track whose details are still coming in: the title is blank for a moment (a failed
+/// read), or the artist follows the title.
+fn same_track(old: &str, new: &str) -> bool {
+    fn parts(key: &str) -> Option<(&str, &str, &str)> {
+        let (app, rest) = key.split_once('|')?;
+        let (title, artist) = rest.rsplit_once('|')?;
+        Some((app, title.trim(), artist.trim()))
+    }
+    let (Some(a), Some(b)) = (parts(old), parts(new)) else { return old == new };
+    a.0 == b.0 && (a.1.is_empty() || b.1.is_empty() || (a.1 == b.1 && (a.2 == b.2 || a.2.is_empty() || b.2.is_empty())))
+}
+
+impl TimelineTracker {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Returns `(duration_ms, position_ms, position_at)` safe for live clock extrapolation.
+    pub fn resolve(&mut self, track_key: &str, status: Status, rate: f64, raw: Option<RawTimeline>, now_ms: i64) -> (i64, i64, i64) {
+        let Some(raw) = raw else {
+            self.reset();
+            return (0, 0, 0);
+        };
+        let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+        let playing = status == Status::Playing;
+        let clamp_pos = |p: i64, dur: i64| if dur > 0 { p.clamp(0, dur) } else { p.max(0) };
+        let extrapolate = |pos: i64, at: i64, r: f64, dur: i64| -> i64 {
+            if at > 0 {
+                let elapsed = (((now_ms - at).max(0) as f64) * r).round() as i64;
+                clamp_pos(pos.saturating_add(elapsed), dur)
+            } else {
+                clamp_pos(pos, dur)
+            }
+        };
+
+        if raw.duration_ms <= 0 && raw.position_ms <= 0 && raw.updated_ms <= 0 {
+            self.initialized = true;
+            self.waiting_fresh = false;
+            self.track_key = track_key.to_string();
+            self.status = status;
+            self.rate = rate;
+            self.raw_dur_ms = 0;
+            self.raw_pos_ms = 0;
+            self.raw_updated_ms = 0;
+            self.anchor_pos_ms = 0;
+            self.anchor_at_ms = 0;
+            return (0, 0, 0);
+        }
+
+        let raw_dur = raw.duration_ms.max(0);
+        let raw_pos = clamp_pos(raw.position_ms, raw_dur);
+        let raw_upd = raw.updated_ms.max(0);
+        let fresh_anchor = |pos: i64, upd: i64| -> (i64, i64) {
+            if !playing {
+                (pos, 0)
+            } else if upd > 0 {
+                (pos, upd.min(now_ms))
+            } else {
+                (pos, now_ms)
+            }
+        };
+
+        if !self.initialized {
+            self.initialized = true;
+            self.waiting_fresh = false;
+            self.track_key = track_key.to_string();
+            self.status = status;
+            self.rate = rate;
+            self.raw_dur_ms = raw_dur;
+            self.raw_pos_ms = raw_pos;
+            self.raw_updated_ms = raw_upd;
+            let (ap, at) = fresh_anchor(raw_pos, raw_upd);
+            self.anchor_pos_ms = ap;
+            self.anchor_at_ms = at;
+            return (raw_dur, ap, at);
+        }
+
+        let timeline_fresh = raw_upd != self.raw_updated_ms || raw_pos != self.raw_pos_ms || raw_dur != self.raw_dur_ms;
+        let mut track_changed = self.track_key != track_key;
+        if track_changed && same_track(&self.track_key, track_key) {
+            // Its clock goes on. A blank title is not a track to remember: the next real one is compared to the last.
+            let blank = track_key.split_once('|').and_then(|(_, rest)| rest.rsplit_once('|')).is_some_and(|(title, _)| title.trim().is_empty());
+            if !blank {
+                self.track_key = track_key.to_string();
+            }
+            track_changed = false;
+        }
+        if track_changed && !timeline_fresh && self.restarted_at.is_some_and(|at| (0..5_000).contains(&(now_ms - at))) {
+            // This track's timeline came just before its name: already on the right clock.
+            self.restarted_at = None;
+            self.track_key = track_key.to_string();
+            track_changed = false;
+        }
+
+        if track_changed {
+            self.restarted_at = None;
+            self.track_key = track_key.to_string();
+            self.status = status;
+            self.rate = rate;
+            if timeline_fresh {
+                self.waiting_fresh = false;
+                self.raw_dur_ms = raw_dur;
+                self.raw_pos_ms = raw_pos;
+                self.raw_updated_ms = raw_upd;
+                let (ap, at) = fresh_anchor(raw_pos, raw_upd);
+                self.anchor_pos_ms = ap;
+                self.anchor_at_ms = at;
+                return (raw_dur, ap, at);
+            }
+            // MediaProperties arrived before TimelineProperties: start from 0 instead of leaking the previous track's clock.
+            self.waiting_fresh = true;
+            self.anchor_pos_ms = 0;
+            self.anchor_at_ms = if playing { now_ms } else { 0 };
+            return (0, self.anchor_pos_ms, self.anchor_at_ms);
+        }
+
+        if timeline_fresh {
+            // Another length, starting near 0. Not after `waiting_fresh`: that one is this track's own, late.
+            let restart = !self.waiting_fresh && raw_dur > 0 && raw_dur != self.raw_dur_ms && raw_pos < 5_000;
+            self.restarted_at = restart.then_some(now_ms);
+            self.waiting_fresh = false;
+            self.raw_dur_ms = raw_dur;
+            self.raw_pos_ms = raw_pos;
+            self.raw_updated_ms = raw_upd;
+            self.status = status;
+            self.rate = rate;
+            let (ap, at) = fresh_anchor(raw_pos, raw_upd);
+            self.anchor_pos_ms = ap;
+            self.anchor_at_ms = at;
+            return (raw_dur, ap, at);
+        }
+
+        let out_dur = if self.waiting_fresh { 0 } else { raw_dur };
+        let was_playing = self.status == Status::Playing;
+        if was_playing && !playing {
+            // Paused without a fresh Position report: freeze at the extrapolated position.
+            self.anchor_pos_ms = extrapolate(self.anchor_pos_ms, self.anchor_at_ms, self.rate, out_dur);
+            self.anchor_at_ms = 0;
+        } else if !was_playing && playing {
+            // Resumed without a fresh LastUpdatedTime: continue from the paused position.
+            self.anchor_at_ms = now_ms;
+        } else if playing && (rate - self.rate).abs() > 1e-4 && self.anchor_at_ms > 0 {
+            self.anchor_pos_ms = extrapolate(self.anchor_pos_ms, self.anchor_at_ms, self.rate, out_dur);
+            self.anchor_at_ms = now_ms;
+        }
+        self.status = status;
+        self.rate = rate;
+        (out_dur, self.anchor_pos_ms, self.anchor_at_ms)
     }
 }
 
@@ -483,6 +662,7 @@ struct HeldMetadata {
 struct Poller {
     cover: Option<Cover>,
     held: Option<HeldMetadata>,
+    timeline: TimelineTracker,
     idle_polls: u32,
     windowed: Option<MediaState>,
     pinned_aumid: Option<String>,
@@ -540,10 +720,11 @@ impl Poller {
         let Some((session, aumid)) = choose_session(manager, self.pinned_aumid.as_deref()) else {
             self.cover = None;
             self.pinned_aumid = None;
+            self.timeline.reset();
             return self.window_only_state();
         };
         if self.pinned_aumid.as_deref().is_some_and(|p| !p.eq_ignore_ascii_case(&aumid)) {
-            // The previously pinned session closed; return cleanly to automatic selection.
+            // Pinned session closed: fall back to automatic selection.
             self.pinned_aumid = None;
         }
         self.idle_polls = 0;
@@ -556,9 +737,20 @@ impl Poller {
             state.artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
             state.album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
         }
+        let mut status = Status::Unknown;
+        let mut rate = 1.0f64;
         if let Ok(info) = session.GetPlaybackInfo() {
-            if let Ok(status) = info.PlaybackStatus() {
-                state.status = Status::from_winrt(status).name().to_string();
+            if let Ok(st) = info.PlaybackStatus() {
+                status = Status::from_winrt(st);
+                state.status = status.name().to_string();
+            }
+            if let Ok(r) = info.PlaybackRate().and_then(|r| r.Value()) {
+                if r.is_finite() && r > 0.0 {
+                    rate = (r * 1000.0).round() / 1000.0;
+                    if (rate - 1.0).abs() > 0.001 {
+                        state.playback_rate = Some(rate);
+                    }
+                }
             }
             if let Ok(controls) = info.Controls() {
                 state.can_next = controls.IsNextEnabled().unwrap_or(false);
@@ -566,15 +758,6 @@ impl Poller {
                 state.can_seek = controls.IsPlaybackPositionEnabled().unwrap_or(false);
             }
         }
-        if let Ok(timeline) = session.GetTimelineProperties() {
-            let start = timeline.StartTime().map(|t| t.Duration).unwrap_or(0);
-            let end = timeline.EndTime().map(|t| t.Duration).unwrap_or(0);
-            let position = timeline.Position().map(|t| t.Duration).unwrap_or(0);
-            state.duration_ms = ((end - start) / 10_000).max(0);
-            state.position_ms = ((position - start) / 10_000).clamp(0, state.duration_ms);
-            state.position_at = timeline.LastUpdatedTime().map(|t| unix_ms(t.UniversalTime)).unwrap_or(0);
-        }
-        state.can_seek &= state.duration_ms > 0;
 
         if state.is_liner {
             // Media keys reach Liner even when its session does not advertise the controls.
@@ -603,14 +786,37 @@ impl Poller {
             }
         }
 
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let raw_timeline = session.GetTimelineProperties().ok().map(|timeline| {
+            let start = timeline.StartTime().map(|t| t.Duration).unwrap_or(0);
+            let end = timeline.EndTime().map(|t| t.Duration).unwrap_or(0);
+            let position = timeline.Position().map(|t| t.Duration).unwrap_or(0);
+            RawTimeline {
+                duration_ms: ((end - start) / 10_000).max(0),
+                position_ms: ((position - start) / 10_000).max(0),
+                updated_ms: timeline.LastUpdatedTime().map(|t| unix_ms(t.UniversalTime)).unwrap_or(0),
+            }
+        });
+        let track_key = format!("{}|{}|{}", state.source_app, state.title, state.artist);
+        let (dur_ms, pos_ms, pos_at) = self.timeline.resolve(&track_key, status, rate, raw_timeline, now_ms);
+        state.duration_ms = dur_ms;
+        state.position_ms = pos_ms;
+        state.position_at = pos_at;
+        state.can_seek &= state.duration_ms > 0;
+
         state.thumbnail = self.cover_for(&session, &state);
         state
     }
 }
 
-/// WinRT `DateTime` (100 ns ticks since 1601) -> Unix milliseconds.
+const WINRT_UNIX_EPOCH: i64 = 116_444_736_000_000_000;
+
+/// WinRT `DateTime` (100 ns ticks since 1601) -> Unix milliseconds, or 0 when unset.
 fn unix_ms(universal_time: i64) -> i64 {
-    (universal_time - 116_444_736_000_000_000) / 10_000
+    if universal_time <= WINRT_UNIX_EPOCH {
+        return 0;
+    }
+    (universal_time - WINRT_UNIX_EPOCH) / 10_000
 }
 
 /// Seek bar click: move the presented session to `position_ms` on the `lucent-media` MTA worker.
@@ -996,6 +1202,75 @@ mod tests {
     fn winrt_time_converts_to_unix_ms() {
         // 2026-01-01T00:00:00Z
         assert_eq!(unix_ms(134_116_992_000_000_000), 1_767_225_600_000);
+        assert_eq!(unix_ms(0), 0);
+        assert_eq!(unix_ms(WINRT_UNIX_EPOCH), 0);
+    }
+
+    #[test]
+    fn timeline_tracker_handles_pause_resume_without_fresh_update() {
+        let mut tt = TimelineTracker::default();
+        let raw = Some(RawTimeline { duration_ms: 180_000, position_ms: 30_000, updated_ms: 100_000 });
+        assert_eq!(tt.resolve("s|a|b", Status::Playing, 1.0, raw, 100_000), (180_000, 30_000, 100_000));
+        // Still playing 5 s later with unchanged SMTC snapshot: anchor stays identical (no event spam).
+        assert_eq!(tt.resolve("s|a|b", Status::Playing, 1.0, raw, 105_000), (180_000, 30_000, 100_000));
+        // Paused at t=105 s without a fresh Position report: freezes at 35 s.
+        assert_eq!(tt.resolve("s|a|b", Status::Paused, 1.0, raw, 105_000), (180_000, 35_000, 0));
+        // Resumed 20 s later at t=125 s with the same stale LastUpdatedTime: continues from 35 s, not 55 s.
+        assert_eq!(tt.resolve("s|a|b", Status::Playing, 1.0, raw, 125_000), (180_000, 35_000, 125_000));
+        // Player later sends an authoritative update: snaps to it.
+        let fresh = Some(RawTimeline { duration_ms: 180_000, position_ms: 36_200, updated_ms: 126_200 });
+        assert_eq!(tt.resolve("s|a|b", Status::Playing, 1.0, fresh, 126_210), (180_000, 36_200, 126_200));
+    }
+
+    #[test]
+    fn timeline_tracker_handles_stale_track_change_and_missing_updated_time() {
+        let mut tt = TimelineTracker::default();
+        let t1 = Some(RawTimeline { duration_ms: 240_000, position_ms: 235_000, updated_ms: 500_000 });
+        assert_eq!(tt.resolve("s|Track1|A", Status::Playing, 1.0, t1, 505_000), (240_000, 235_000, 500_000));
+        // Track2 metadata arrives before TimelineProperties updates: reset to 0 instead of leaking Track1's clock.
+        assert_eq!(tt.resolve("s|Track2|A", Status::Playing, 1.0, t1, 506_000), (0, 0, 506_000));
+        // Track2's real timeline arrives with LastUpdatedTime == 0: anchor at now_ms.
+        let t2 = Some(RawTimeline { duration_ms: 180_000, position_ms: 1_200, updated_ms: 0 });
+        assert_eq!(tt.resolve("s|Track2|A", Status::Playing, 1.0, t2, 507_000), (180_000, 1_200, 507_000));
+        // Still playing 2 s later: keeps the synthesized anchor.
+        assert_eq!(tt.resolve("s|Track2|A", Status::Playing, 1.0, t2, 509_000), (180_000, 1_200, 507_000));
+    }
+
+    #[test]
+    fn a_timeline_ahead_of_its_track_name_keeps_the_clock() {
+        let mut tt = TimelineTracker::default();
+        let t1 = Some(RawTimeline { duration_ms: 240_000, position_ms: 235_000, updated_ms: 500_000 });
+        tt.resolve("s|Track1|A", Status::Playing, 1.0, t1, 500_000);
+        let t2 = Some(RawTimeline { duration_ms: 180_000, position_ms: 0, updated_ms: 505_000 });
+        assert_eq!(tt.resolve("s|Track1|A", Status::Playing, 1.0, t2, 505_000), (180_000, 0, 505_000));
+        assert_eq!(tt.resolve("s|Track2|A", Status::Playing, 1.0, t2, 505_400), (180_000, 0, 505_000));
+        // Skipped later with no new timeline yet: that clock belongs to Track2, so Track3 starts from 0.
+        assert_eq!(tt.resolve("s|Track3|A", Status::Playing, 1.0, t2, 530_000), (0, 0, 530_000));
+    }
+
+    #[test]
+    fn details_that_come_in_late_do_not_restart_the_track() {
+        let mut tt = TimelineTracker::default();
+        let raw = Some(RawTimeline { duration_ms: 200_000, position_ms: 60_000, updated_ms: 1_000 });
+        let clock = (200_000, 60_000, 1_000);
+        assert_eq!(tt.resolve("s|Song|", Status::Playing, 1.0, raw, 1_000), clock);
+        assert_eq!(tt.resolve("s|Song|Band", Status::Playing, 1.0, raw, 2_000), clock);
+        assert_eq!(tt.resolve("s||", Status::Playing, 1.0, raw, 3_000), clock);
+        assert_eq!(tt.resolve("s|Song|Band", Status::Playing, 1.0, raw, 4_000), clock);
+        // Another track after the blank one still starts over, as does the same title by someone else.
+        assert_eq!(tt.resolve("s||", Status::Playing, 1.0, raw, 5_000), clock);
+        assert_eq!(tt.resolve("s|Song|Cover band", Status::Playing, 1.0, raw, 6_000), (0, 0, 6_000));
+    }
+
+    #[test]
+    fn timeline_tracker_reanchors_on_playback_rate_change() {
+        let mut tt = TimelineTracker::default();
+        let raw = Some(RawTimeline { duration_ms: 120_000, position_ms: 10_000, updated_ms: 1_000 });
+        assert_eq!(tt.resolve("s|a|b", Status::Playing, 1.0, raw, 1_000), (120_000, 10_000, 1_000));
+        // After 4 s at 1.0x -> 14 s, switch to 1.5x.
+        assert_eq!(tt.resolve("s|a|b", Status::Playing, 1.5, raw, 5_000), (120_000, 14_000, 5_000));
+        // After 2 s at 1.5x -> pause freezes at 17 s.
+        assert_eq!(tt.resolve("s|a|b", Status::Paused, 1.5, raw, 7_000), (120_000, 17_000, 0));
     }
 
     #[test]
@@ -1050,7 +1325,7 @@ mod tests {
         assert!(acknowledged(MediaCommand::Next, &playing, &obs(Status::Playing, "c|d", 10)));
         assert!(acknowledged(MediaCommand::Previous, &playing, &obs(Status::Playing, "a|b", 0)));
         assert!(!acknowledged(MediaCommand::Next, &playing, &playing));
-        // Normal forward playback progress must NOT false-positive a Next/Previous ACK.
+        // Forward progress alone is not a skip acknowledgement.
         assert!(!acknowledged(MediaCommand::Next, &playing, &obs(Status::Playing, "a|b", 12)));
     }
 

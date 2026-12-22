@@ -229,6 +229,10 @@ impl Switcher {
         self.due = Some(Instant::now() + DELAY);
     }
 
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
     pub fn close(&mut self) {
         if self.panel.shown {
             let _ = window_previews::show_live(self.panel.hwnd.0 as isize, self.panel.scale, Vec::new());
@@ -284,7 +288,6 @@ impl Switcher {
     /// Pointer input; the window a click picked.
     pub fn window_event(&mut self, event: WindowEvent, hover: bool) -> Option<i64> {
         if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
-            // Update scale before re-placing so DPI changes never leave the switcher at stale physical bounds.
             self.panel.scale = scale_factor;
             self.panel.place(self.panel.pos);
             return None;

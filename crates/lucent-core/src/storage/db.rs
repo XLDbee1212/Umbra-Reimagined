@@ -216,14 +216,23 @@ fn rebuild(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
         let conn = Connection::open(&fresh)?;
         let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         conn.execute_batch(SCHEMA)?;
-        conn.execute("ATTACH ?1 AS old", params![path.to_string_lossy()])?;
-        // `WHERE` turns off SQLite's bulk-copy shortcut, which would copy the broken index pages along.
-        for table in ["kv", "notes", "todos", "screen_time", "secrets"] {
-            if let Err(err) = conn.execute(&format!("INSERT OR IGNORE INTO main.{table} SELECT * FROM old.{table} NOT INDEXED WHERE true"), []) {
-                eprintln!("[lucent] {table} could not be recovered: {err}");
+        if let Err(err) = conn.execute("ATTACH ?1 AS old", params![path.to_string_lossy()]) {
+            // Completely trashed header (SQLITE_NOTADB): still quarantine the broken file and start clean.
+            eprintln!("[lucent] damaged database could not be attached ({err}); starting fresh");
+        } else {
+            // `WHERE` turns off SQLite's bulk-copy shortcut, which would copy the broken index pages along.
+            for table in ["kv", "notes", "todos", "screen_time", "secrets"] {
+                if let Err(err) = conn.execute(&format!("INSERT OR IGNORE INTO main.{table} SELECT * FROM old.{table} NOT INDEXED WHERE true"), []) {
+                    eprintln!("[lucent] {table} could not be recovered: {err}");
+                }
             }
+            let _ = conn.execute_batch("DETACH old");
         }
-        conn.execute_batch("DETACH old")?;
+        // Flush rebuilt rows out of the temporary WAL before renaming `fresh` into place.
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(with(&fresh, suffix));
     }
     let damaged = with(path, &format!(".damaged-{}", now_ts()));
     // The old WAL must leave with its db: replayed onto the fresh file it would corrupt it again.

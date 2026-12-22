@@ -182,7 +182,14 @@ impl Calc<'_> {
 fn split_conversion(q: &str) -> Option<(f64, String, String)> {
     let f = fold(q).replace(',', ".");
     let words: Vec<&str> = f.split_whitespace().collect();
-    let sep = words.iter().position(|w| matches!(*w, "to" | "in" | "en" | "vers" | "=" | "->" | "dans"))?;
+    // Prefer an unambiguous separator ("to", "en", "vers", "=", "->", "dans") or the last matching token
+    // so unit abbreviations like "10 in to cm" (inches -> cm) don't split on "in".
+    // The last word is the target unit, never the separator ("10 cm in in", "500 go in to").
+    let head = &words[..words.len().saturating_sub(1)];
+    let sep = head
+        .iter()
+        .position(|w| matches!(*w, "to" | "en" | "vers" | "=" | "->" | "dans"))
+        .or_else(|| head.iter().rposition(|w| *w == "in"))?;
     let (left, right) = (&words[..sep], &words[sep + 1..]);
     if left.is_empty() || right.is_empty() {
         return None;
@@ -595,6 +602,11 @@ mod tests {
         assert_eq!(first_value("100 usd to eur").as_deref(), Some("80"));
         assert_eq!(first_value("1 gb in mb").as_deref(), Some("1\u{202F}000"));
         assert_eq!(first_value("10 km to kg"), None);
+        // A target unit spelled like a separator.
+        assert_eq!(split_conversion("10 cm in in"), Some((10.0, "cm".into(), "in".into())));
+        assert_eq!(split_conversion("500 go in to"), Some((500.0, "go".into(), "to".into())));
+        assert_eq!(split_conversion("10 in to cm"), Some((10.0, "in".into(), "cm".into())));
+        assert_eq!(split_conversion("10 km to"), None);
         assert!(wants_rates("100 usd to eur") && !wants_rates("10 km to mi"));
     }
 

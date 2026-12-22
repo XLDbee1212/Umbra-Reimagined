@@ -71,12 +71,14 @@ pub(super) struct TrayPress {
     at: (f32, f32),
     cursor: (f32, f32),
     dragging: bool,
+    /// Held over a top / bottom bar: dropped now, the icon goes beside the chevron.
+    over_bar: bool,
 }
 
 impl Dock {
     pub(super) fn press_tray(&mut self, p: (f32, f32), screen: (f32, f32)) -> bool {
         let Some(id) = tray::hit(&self.widgets, &self.size, &self.settings.tray_icon_size, self.rtl(), p) else { return false };
-        self.tray_press = Some(TrayPress { id, at: screen, cursor: screen, dragging: false });
+        self.tray_press = Some(TrayPress { id, at: screen, cursor: screen, dragging: false, over_bar: false });
         true
     }
 
@@ -89,9 +91,34 @@ impl Dock {
             self.widgets.close();
         }
         if press.dragging {
-            self.preview_pin(self.pin_destination(p));
+            if self.side() {
+                // A left / right bar only has room for the chevron: its pins go in the app strip.
+                self.preview_pin(self.pin_destination(p));
+            } else {
+                let over = self.tray_drop_at(p);
+                if let Some(press) = &mut self.tray_press {
+                    press.over_bar = over;
+                }
+            }
         }
         true
+    }
+
+    /// Dropping a hidden icon at `p` keeps it: anywhere on a top / bottom bar, since it always lands beside the chevron.
+    fn tray_drop_at(&self, p: (f32, f32)) -> bool {
+        in_capsule(self.screen_pill(), self.radius(), p) && !self.on_shelf(p)
+    }
+
+    /// Where a dropped hidden icon lands on a top / bottom bar: the end of the kept icons, against the chevron.
+    pub(super) fn tray_marker(&self) -> Option<[f32; 4]> {
+        self.tray_press.as_ref().filter(|press| press.dragging && press.over_bar)?;
+        let k = self.widgets.items.iter().position(|it| it.widget == "hidden-tray")?;
+        let tile = *self.widgets.tiles.get(k)?;
+        let chevron = tray::chevron_width(&self.size).min(tile[2]);
+        let x = if self.rtl() { tile[0] + chevron } else { tile[0] + tile[2] - chevron };
+        let [_, y, _, h] = self.screen_pill();
+        let len = self.size.icon * 0.85;
+        Some([x - 1.5, y + (h - len) / 2.0, 3.0, len])
     }
 
     pub(super) fn release_tray(&mut self, p: (f32, f32)) -> Option<Command> {
@@ -115,6 +142,21 @@ impl Dock {
                 }
             }
             return None;
+        }
+        if !self.side() {
+            if !self.tray_drop_at(p) {
+                return None;
+            }
+            let icon = find(&self.widgets.data, &press.id)?;
+            let kept = tray::pin_of(&self.widgets.data, &self.settings.tray_pinned, &press.id);
+            if kept.is_some() && !self.tray_on_strip(&press.id) {
+                return None;
+            }
+            let pin = kept.map_or_else(|| tray::pin_key(&self.widgets.data, icon), str::to_owned);
+            // An icon pinned among the apps by an older version moves over instead of showing twice.
+            let mut order = self.settings.app_order.clone();
+            order.retain(|v| !self.stands_for(v, &press.id));
+            return Some(Command::KeepTray { order, pin });
         }
         let slot = self.pin_destination(p)?;
         let icon = find(&self.widgets.data, &press.id)?;
@@ -143,7 +185,7 @@ impl Dock {
 
         let Some(press) = &self.tray_press else { return };
         let icon = find(&self.widgets.data, &press.id);
-        let pinning = self.pin_slot.is_some() && icon.is_some();
+        let pinning = (self.pin_slot.is_some() || press.over_bar) && icon.is_some();
         let (status, symbol) = if pinning { (GREEN, glyph::CHECK) } else { (RED, glyph::CLOSE) };
         let pin = i18n::ui(self.lang, "tray.dropPin");
         let cancel = i18n::ui(self.lang, "tray.dropCancel");

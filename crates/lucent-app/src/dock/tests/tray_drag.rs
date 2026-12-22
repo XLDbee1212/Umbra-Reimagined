@@ -34,16 +34,29 @@ fn tray_drag_inserts_between_apps_on_each_edge_in_both_reading_directions() {
             d.pointer_down(Button::Left, start, None);
             assert!(d.holds_pointer(), "{position} {lang:?}");
             d.pointer_move(gap);
-            assert_eq!(d.pin_slot, Some(1), "{position} {lang:?}");
+            // A left / right bar has no room beside the chevron: only there the icon goes between the apps.
+            assert_eq!(d.pin_slot, d.side().then_some(1), "{position} {lang:?}");
             let frame = d.frame(1.0, &mut Fixed, 1.0);
-            assert!(d.pin_marker().is_some());
+            let marker = d.pin_marker().expect("where it lands");
+            if !d.side() {
+                let tile = d.widgets.tiles[0];
+                assert!(marker[0] >= tile[0] - 2.0 && marker[0] <= tile[0] + tile[2], "beside the chevron: {marker:?} {tile:?}");
+            }
             assert!(frame.texts.iter().any(|t| t.text == i18n::ui(lang, "tray.dropPin")));
             assert!(frame.texts.iter().any(|t| t.text == "Esc"));
             assert!(frame.texts.iter().any(|t| t.text == widgets::ui::glyph::CHECK.to_string()));
             assert!(!frame.acts.iter().any(|a| matches!(a, Act::Tray(..))));
-            let Some(Command::TrayOrder { order, compact }) = d.pointer_up(Button::Left, gap, &mut Fixed, 1.0) else { panic!("no drop at {position} {lang:?}") };
-            assert_eq!(compact, "chat");
-            assert_eq!(order, ["a", ID]);
+            match d.pointer_up(Button::Left, gap, &mut Fixed, 1.0) {
+                Some(Command::TrayOrder { order, compact }) if d.side() => {
+                    assert_eq!(compact, "chat");
+                    assert_eq!(order, ["a", ID]);
+                }
+                Some(Command::KeepTray { order, pin }) if !d.side() => {
+                    assert_eq!(pin, "chat|notify-7", "one of the app's two icons");
+                    assert!(order.is_empty());
+                }
+                other => panic!("no drop at {position} {lang:?}: {other:?}"),
+            }
             assert!(!d.holds_pointer() && d.pin_marker().is_none());
         }
     }
@@ -58,7 +71,7 @@ fn tray_drag_cancel_hint_stays_visible_at_window_edges_and_clears_on_escape() {
         d.pointer_down(Button::Left, start, None);
         assert!(!d.tray_dragging());
         d.pointer_move(gap);
-        assert!(d.pin_slot.is_some());
+        assert!(d.pin_slot.is_some() || d.pin_marker().is_some());
         for pos in [(-80.0, -80.0), (d.screen.0 + 120.0, d.screen.1 + 100.0)] {
             d.pointer_move(pos);
             let scale = 1.5;
@@ -99,9 +112,10 @@ fn tray_pin_tracks_live_icon_reorders_and_unpins_without_becoming_a_launcher() {
     let (mut d, start, gap) = tray_dock("bottom", Lang::En);
     d.settings.app_order = vec![ID.into(), "a".into(), "b".into(), "c".into()];
     d.pointer_down(Button::Left, start, None);
-    let Some(Command::TrayOrder { order, .. }) = d.pointer_up(Button::Left, gap, &mut Fixed, 1.0) else { panic!("quick drop") };
-    assert_eq!(order, ["a", ID, "b", "c"]);
-    d.settings.app_order = order;
+    let Some(Command::KeepTray { order, pin }) = d.pointer_up(Button::Left, gap, &mut Fixed, 1.0) else { panic!("quick drop") };
+    assert_eq!((order.as_slice(), pin.as_str()), (["a", "b", "c"].map(String::from).as_slice(), "chat|notify-7"), "it moves over, never twice");
+    // Pinned among the apps by an older version: still shown there until it is moved or unpinned.
+    d.settings.app_order = ["a", ID, "b", "c"].map(String::from).into();
     let mut list = d.apps.clone();
     let data = &mut d.widgets.data;
     let active = data.get("tray").clone();
@@ -182,4 +196,90 @@ fn tray_order_survives_settings_reload_and_never_appears_in_start() {
     d.set_apps(list);
     assert_eq!(d.apps.iter().map(|app| app.id.as_str()).collect::<Vec<_>>(), [ID, "tray-item:chat|notify-8", "a", "b", "c"]);
     assert_eq!(d.start_pin_values().len(), 3);
+}
+
+#[test]
+fn right_click_on_flyout_and_pinned_tray_icons_survives_a_frame_between_press_and_release() {
+    // Regression: Input::end_frame() used to clear `press_at` on `!down`, wiping right/middle clicks on the frame
+    // drawn right after MouseInput(Pressed).
+    let (mut d, start, _) = tray_dock("bottom", Lang::En);
+    d.pointer_move(start);
+    d.pointer_down(Button::Right, start, None);
+    // Simulate main.rs redrawing immediately on MouseInput(Pressed) before MouseInput(Released).
+    d.frame(0.016, &mut Fixed, 1.0);
+    d.pointer_up(Button::Right, start, &mut Fixed, 1.0);
+    let frame = d.frame(0.016, &mut Fixed, 1.0);
+    assert!(
+        frame.acts.iter().any(|a| matches!(a, Act::Tray(id, TrayAction::Menu) if id == "notify-7")),
+        "plain right-click on a live flyout icon must open the app's native tray menu: {:?}",
+        frame.acts
+    );
+
+    // Pinned tray icon next to the chevron on the bar.
+    let mut d = dock(Lang::En);
+    d.apply_settings(Settings { position: "bottom".into(), tray_pinned: vec!["chat".into()], ..d.settings.clone() }, Lang::En);
+    d.set_window(1920.0, 960.0);
+    d.set_layout(["apps", "hidden-tray"].map(|widget| Item { instance: widget.into(), widget: widget.into(), span: Span::Auto }).into());
+    d.widgets.data.apply("tray", serde_json::json!([
+        {"id":"notify-7","name":"Chat","exe":"C:\\Chat.exe","hasMenu":true}
+    ]));
+    for _ in 0..5 { d.frame(1.0, &mut Fixed, 1.0); }
+    let tile = d.widgets.tiles[0];
+    let pinned_pt = (tile[0] + 10.0, tile[1] + tile[3] / 2.0);
+    d.pointer_move(pinned_pt);
+    d.pointer_down(Button::Right, pinned_pt, None);
+    d.frame(0.016, &mut Fixed, 1.0);
+    d.pointer_up(Button::Right, pinned_pt, &mut Fixed, 1.0);
+    let frame = d.frame(0.016, &mut Fixed, 1.0);
+    assert!(
+        frame.acts.iter().any(|a| matches!(a, Act::Tray(id, TrayAction::Menu) if id == "notify-7")),
+        "right-click on a bar-pinned tray icon must open its native menu: {:?}",
+        frame.acts
+    );
+    assert!(d.menu.is_none(), "must not fall through to Lucent's widget menu");
+}
+
+#[test]
+fn a_hidden_icon_dropped_anywhere_on_the_bar_is_kept_beside_the_chevron_once() {
+    let (mut d, start, _) = tray_dock("bottom", Lang::En);
+    let [x, y, w, h] = d.pill();
+    let ends = [(x + 24.0, y + h / 2.0), (x + w - 24.0, y + h / 2.0)];
+    for at in ends {
+        d.pointer_down(Button::Left, start, None);
+        d.pointer_move(at);
+        assert_eq!(d.pointer_up(Button::Left, at, &mut Fixed, 1.0), Some(Command::KeepTray { order: Vec::new(), pin: "chat|notify-7".into() }));
+        d.widgets.open_widget("hidden-tray");
+        for _ in 0..5 { d.frame(1.0, &mut Fixed, 1.0); }
+    }
+    // Kept already: dropped again, nothing changes.
+    d.settings.tray_pinned = vec!["chat|notify-7".into()];
+    d.widgets.close();
+    for _ in 0..5 { d.frame(1.0, &mut Fixed, 1.0); }
+    d.widgets.open_widget("hidden-tray");
+    for _ in 0..5 { d.frame(1.0, &mut Fixed, 1.0); }
+    let data = &d.widgets.data;
+    let pins = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let of = |names: &[&str], id: &str| widgets::tray::pin_of(data, &pins(names), id).map(str::to_owned);
+    assert_eq!(of(&["chat|notify-7"], "notify-7").as_deref(), Some("chat|notify-7"));
+    assert_eq!(of(&["chat|notify-7"], "notify-8"), None, "the app's other icon is not kept with it");
+    assert_eq!(of(&["chat"], "notify-7").as_deref(), Some("chat"), "saved by name before");
+    assert_eq!(of(&["chat", "chat|notify-7"], "notify-7").as_deref(), Some("chat|notify-7"), "an id goes before a name");
+    assert_eq!(of(&["chat", "chat|notify-7"], "notify-8").as_deref(), Some("chat"));
+    assert_eq!(of(&["chat|gone"], "notify-7").as_deref(), Some("chat|gone"), "found again under a new id");
+}
+
+#[test]
+fn a_kept_icon_without_a_menu_of_its_own_opens_lucents() {
+    let mut d = dock(Lang::En);
+    d.apply_settings(Settings { position: "bottom".into(), tray_pinned: vec!["chat".into()], ..d.settings.clone() }, Lang::En);
+    d.set_window(1920.0, 960.0);
+    d.set_layout(["apps", "hidden-tray"].map(|widget| Item { instance: widget.into(), widget: widget.into(), span: Span::Auto }).into());
+    d.widgets.data.apply("tray", serde_json::json!([{"id":"notify-7","name":"Chat","exe":"C:\\Chat.exe"}]));
+    for _ in 0..5 { d.frame(1.0, &mut Fixed, 1.0); }
+    let tile = d.widgets.tiles[0];
+    click(&mut d, Button::Right, (tile[0] + 10.0, tile[1] + tile[3] / 2.0));
+    let frame = d.frame(0.016, &mut Fixed, 1.0);
+    assert!(!frame.acts.iter().any(|a| matches!(a, Act::Tray(..))), "{:?}", frame.acts);
+    let menu = d.menu.as_ref().expect("Lucent's menu");
+    assert!(menu.entries.iter().any(|e| e.action == Action::Unpin) && menu.entries.iter().any(|e| e.action == Action::Quit));
 }

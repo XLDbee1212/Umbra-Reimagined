@@ -318,7 +318,7 @@ pub fn restore_for_exit() {
     let original = ORIGINAL_STATE.load(Ordering::SeqCst);
     let flips = modified && original != u32::MAX && get_state() & ABS_AUTOHIDE != original & ABS_AUTOHIDE;
     let icons = if reserved || flips { super::desktop_icons::snapshot() } else { None };
-    // Release appbars BEFORE restoring taskbar auto-hide so both work-area changes settle in a single icon pass.
+    // Release appbars before restoring auto-hide so both work-area changes settle in one icon pass.
     super::appbar::release_all();
     show_all();
     if modified {
@@ -365,8 +365,7 @@ pub fn restore() {
         if flips {
             set_state(original);
         }
-        // Only clear MODIFIED and taskbar_state.json once Explorer is actually running to receive ABM_SETSTATE;
-        // otherwise a second restore() during shutdown would delete taskbar_state.json and break #19 recovery.
+        // Clear the flag and persisted file only while Explorer is running to receive ABM_SETSTATE (#19).
         if shell {
             MODIFIED.store(false, Ordering::SeqCst);
             clear_persisted();

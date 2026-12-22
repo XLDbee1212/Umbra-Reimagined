@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, M
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_POSCHANGED, APPBARDATA, SHAppBarMessage};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, LWA_ALPHA, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetLayeredWindowAttributes,
+    CreateWindowExW, DefWindowProcW, LWA_ALPHA, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetLayeredWindowAttributes,
     SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
@@ -289,6 +289,10 @@ pub(crate) fn sync() {
                 if hwnd != 0 {
                     icons.get_or_init(super::desktop_icons::snapshot);
                     remove(hwnd);
+                    unsafe {
+                        let _ = ShowWindow(slot.hwnd, SW_HIDE);
+                        let _ = SetWindowPos(slot.hwnd, None, -32000, -32000, 1, 1, SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
                     changed = true;
                 }
                 slot.applied = None;
@@ -298,6 +302,9 @@ pub(crate) fn sync() {
             // Position on the target monitor *before* ABM_NEW / ABM_QUERYPOS / ABM_SETPOS: the shell looks up
             // an appbar's monitor from its window, and create_window starts off-screen at (-32000, -32000).
             unsafe {
+                if slot.applied.is_none() {
+                    let _ = ShowWindow(slot.hwnd, SW_SHOWNOACTIVATE);
+                }
                 let _ = SetWindowPos(
                     slot.hwnd,
                     None,

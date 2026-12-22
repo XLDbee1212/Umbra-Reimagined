@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible, IsZoomed, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT};
 use windows::core::BOOL;
 use winit::event_loop::EventLoopProxy;
 
@@ -172,6 +172,9 @@ struct PerDock {
     hold: FullscreenHold,
     hold_hwnd: isize,
     unmax_since: Option<Instant>,
+    last_max_scan: Option<Instant>,
+    last_max_front: isize,
+    last_max_scan_hit: bool,
     auto: AutoHide,
     /// Shown over a fullscreen app by the edge (`fullscreen_reveal`).
     peek: bool,
@@ -252,6 +255,12 @@ fn any_maximized_on(monitor: RECT) -> bool {
             if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
                 return BOOL(1);
             }
+            let mut wr = RECT::default();
+            if GetWindowRect(hwnd, &mut wr).is_ok()
+                && (wr.right <= ctx.monitor.left || wr.left >= ctx.monitor.right || wr.bottom <= ctx.monitor.top || wr.top >= ctx.monitor.bottom)
+            {
+                return BOOL(1);
+            }
             let mut cloaked = 0u32;
             let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, std::mem::size_of::<u32>() as u32);
             if cloaked != 0 {
@@ -287,6 +296,12 @@ fn any_snapped_on(monitor: RECT) -> bool {
             }
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             if ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0) != 0 {
+                return BOOL(1);
+            }
+            let mut wr = RECT::default();
+            if GetWindowRect(hwnd, &mut wr).is_ok()
+                && (wr.right <= ctx.monitor.left || wr.left >= ctx.monitor.right || wr.bottom <= ctx.monitor.top || wr.top >= ctx.monitor.bottom)
+            {
                 return BOOL(1);
             }
             let mut cloaked = 0u32;
@@ -365,7 +380,16 @@ fn elsewhere(fg: Option<&ForegroundInfo>, monitor: RECT) -> bool {
 /// Window `hwnd` still covers `monitor`.
 fn still_covers(hwnd: isize, monitor: RECT) -> bool {
     let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
-    (unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }) && should_hide_for(foreground_info(h).as_ref(), monitor, true)
+    let visible = unsafe {
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            false
+        } else {
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, std::mem::size_of::<u32>() as u32);
+            cloaked == 0
+        }
+    };
+    visible && should_hide_for(foreground_info(h).as_ref(), monitor, true)
 }
 
 fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receiver<()>, proxy: EventLoopProxy<E>) {
@@ -417,10 +441,18 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 let transient_focus = fg.as_ref().is_none_or(|f| f.own_process);
                 let raw = if transient_focus {
                     st.maximized
+                } else if front_max {
+                    true
                 } else {
-                    front_max
-                        || (adaptive_keep_stretched && any_maximized_on(d.monitor))
-                        || (adaptive_split_stretch && !desktop_in_front(fg.as_ref()) && any_snapped_on(d.monitor))
+                    let front_raw = front.0 as isize;
+                    let due = st.last_max_front != front_raw || st.last_max_scan.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250));
+                    if due {
+                        st.last_max_front = front_raw;
+                        st.last_max_scan = Some(now);
+                        st.last_max_scan_hit = (adaptive_keep_stretched && any_maximized_on(d.monitor))
+                            || (adaptive_split_stretch && !desktop_in_front(fg.as_ref()) && any_snapped_on(d.monitor));
+                    }
+                    st.last_max_scan_hit
                 };
                 if raw {
                     st.unmax_since = None;
@@ -483,7 +515,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             // over a fullscreen game: aiming low brought the bar up mid-game (#73).
             // No edge reveal over games any more (2026-12-13: nobody used it, and it brought the bar up mid-game): only a
             // screen whose game is not in front (focus on another screen) gets its bar back at the edge.
-            // Keep an edge-peeked dock open while the user interacts with a Lucent flyout (Start / Search) over a maximized window.
+            // Keep a peeked dock open while a Lucent flyout holds it or has focus.
             let keep_peek = st.peek && (d.hold || fg.as_ref().is_some_and(|f| f.own_process));
             if full && ((reveal && covered_elsewhere) || only_max || keep_peek) {
                 if let Some(c) = cursor {
