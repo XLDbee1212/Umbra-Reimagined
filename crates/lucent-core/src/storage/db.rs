@@ -38,29 +38,46 @@ pub struct ScreenTimeDay {
     pub top_apps: Vec<ScreenTimeApp>,
 }
 
-/// `%APPDATA%` folder name; lucent-obsidian sets its own (`set_data_folder`) so it never shares Lucent's settings.
+/// `%APPDATA%` folder name; umbra-reimagined sets its own (`set_data_folder`) so it never shares Lucent's settings.
 /// The taskbar state, appbars and exit.log keep their shared `lucent` paths: both apps must agree on the original taskbar.
 static FOLDER: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
-/// Call first thing in `main`, before anything reads `data_dir`. On the first run the folder starts as a copy of
-/// `%APPDATA%\lucent-optimized` (its former name), else `%APPDATA%\lucent` (settings, layout, pins, media), so the separate profile begins where Lucent was.
+/// Call first thing in `main`, before anything reads `data_dir`.
 pub fn set_data_folder(name: &'static str) {
-    if FOLDER.set(name).is_err() {
-        return;
-    }
-    let base = appdata();
-    let to = base.join(name);
-    if to.exists() {
-        return;
-    }
-    if let Some(from) = first_profile(&base) {
-        let _ = copy_dir(&from, &to);
+    let _ = FOLDER.set(name);
+}
+
+/// The first run: the folder starts as a copy of Lucent Obsidian's (settings, layout, pins, media), else of an older
+/// Lucent's. Call once this copy holds the single-instance mutex, which Lucent Obsidian shares: a database copied while
+/// it is open can come out torn.
+pub fn seed_data_folder() {
+    if let Some(name) = FOLDER.get() {
+        seed(&appdata(), name);
     }
 }
 
-/// The profile a new data folder starts from: the app's former name, else Lucent's.
+/// The copy lands beside the folder first, so an interrupted one is started again instead of kept half done.
+fn seed(base: &std::path::Path, name: &str) {
+    let to = base.join(name);
+    if to.join("lucent.db").exists() {
+        return;
+    }
+    let Some(from) = first_profile(base) else { return };
+    let partial = base.join(format!("{name}.partial"));
+    let _ = std::fs::remove_dir_all(&partial);
+    let moved = copy_dir(&from, &partial).and_then(|()| {
+        // Made early by a log: nothing of the user's is in it without a database.
+        let _ = std::fs::remove_dir_all(&to);
+        std::fs::rename(&partial, &to)
+    });
+    if let Err(err) = moved {
+        eprintln!("[umbra] could not copy the settings of Lucent: {err}");
+    }
+}
+
+/// The profile a new data folder starts from: Lucent Obsidian's, its former name's, else Lucent 2.x's.
 fn first_profile(base: &std::path::Path) -> Option<PathBuf> {
-    ["lucent-optimized", "lucent"].into_iter().map(|n| base.join(n)).find(|p| p.is_dir())
+    ["lucent-obsidian", "lucent-optimized", "lucent"].into_iter().map(|n| base.join(n)).find(|p| p.is_dir())
 }
 
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
@@ -105,12 +122,12 @@ pub fn migrate_legacy_data() {
     let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) else { return };
     let Some((name, identifier)) = legacy_source(&appdata) else { return };
     if let Err(err) = migrate_dir(&appdata.join(name), &data_dir()) {
-        eprintln!("[lucent] could not copy the {name} data: {err}");
+        eprintln!("[umbra] could not copy the {name} data: {err}");
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         let storage: PathBuf = ["EBWebView", "Default", "Local Storage"].iter().collect();
         if let Err(err) = migrate_dir(&local.join(identifier).join(&storage), &local.join("com.ayoubyone.lucent").join(&storage)) {
-            eprintln!("[lucent] could not copy the {name} localStorage: {err}");
+            eprintln!("[umbra] could not copy the {name} localStorage: {err}");
         }
     }
 }
@@ -218,12 +235,12 @@ fn rebuild(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
         conn.execute_batch(SCHEMA)?;
         if let Err(err) = conn.execute("ATTACH ?1 AS old", params![path.to_string_lossy()]) {
             // Completely trashed header (SQLITE_NOTADB): still quarantine the broken file and start clean.
-            eprintln!("[lucent] damaged database could not be attached ({err}); starting fresh");
+            eprintln!("[umbra] damaged database could not be attached ({err}); starting fresh");
         } else {
             // `WHERE` turns off SQLite's bulk-copy shortcut, which would copy the broken index pages along.
             for table in ["kv", "notes", "todos", "screen_time", "secrets"] {
                 if let Err(err) = conn.execute(&format!("INSERT OR IGNORE INTO main.{table} SELECT * FROM old.{table} NOT INDEXED WHERE true"), []) {
-                    eprintln!("[lucent] {table} could not be recovered: {err}");
+                    eprintln!("[umbra] {table} could not be recovered: {err}");
                 }
             }
             let _ = conn.execute_batch("DETACH old");
@@ -279,7 +296,7 @@ impl Db {
         if corrupted {
             drop(conn);
             if let Err(err) = rebuild(path) {
-                eprintln!("[lucent] could not rebuild the damaged database: {err}");
+                eprintln!("[umbra] could not rebuild the damaged database: {err}");
             }
             conn = Connection::open(path)?;
             conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -575,6 +592,23 @@ mod tests {
         assert_eq!(super::first_profile(&base), Some(base.join("lucent")));
         std::fs::create_dir_all(base.join("lucent-optimized")).unwrap();
         assert_eq!(super::first_profile(&base), Some(base.join("lucent-optimized")));
+        std::fs::create_dir_all(base.join("lucent-obsidian").join("media")).unwrap();
+        assert_eq!(super::first_profile(&base), Some(base.join("lucent-obsidian")));
+        for (file, text) in [("lucent.db", "db"), ("media/start.png", "png"), ("exit.log", "log")] {
+            std::fs::write(base.join("lucent-obsidian").join(file), text).unwrap();
+        }
+        // Left by a run that stopped half way, and a folder a log made: neither passes for the profile.
+        std::fs::create_dir_all(base.join("umbra.partial")).unwrap();
+        std::fs::write(base.join("umbra.partial").join("lucent.db"), "torn").unwrap();
+        std::fs::create_dir_all(base.join("umbra")).unwrap();
+        super::seed(&base, "umbra");
+        let read = |f: &str| std::fs::read_to_string(base.join("umbra").join(f)).ok();
+        assert_eq!((read("lucent.db").as_deref(), read("media/start.png").as_deref(), read("exit.log")), (Some("db"), Some("png"), None));
+        assert!(!base.join("umbra.partial").exists());
+        // The next runs keep what the user changed since.
+        std::fs::write(base.join("umbra").join("lucent.db"), "mine").unwrap();
+        super::seed(&base, "umbra");
+        assert_eq!(read("lucent.db").as_deref(), Some("mine"));
         std::fs::remove_dir_all(&base).unwrap();
     }
 

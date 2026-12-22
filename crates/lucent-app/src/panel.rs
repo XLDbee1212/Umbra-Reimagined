@@ -89,13 +89,16 @@ pub struct Panel {
     lum: f32,
     /// Deep matte frost over the live desktop (Settings, System Settings style): heavy blur, no lens refraction.
     pub matte: bool,
+    /// The next `draw` is read back here instead of shown (`readme_pictures.rs`).
+    #[cfg(test)]
+    pub picture: Option<(u32, u32, Vec<u8>)>,
 }
 
 impl Panel {
     /// A hidden panel with its card's top-left at `pos` (screen px).
     pub fn new(event_loop: &ActiveEventLoop, gpus: &mut Vec<Gpu>, pos: (i32, i32), card: (f32, f32), radius: f32, lang: Lang, class: &str, exclude: bool) -> Result<Panel, String> {
         let attrs = Window::default_attributes()
-            .with_title("Lucent Obsidian")
+            .with_title("Umbra Reimagined")
             .with_transparent(true)
             .with_decorations(false)
             .with_resizable(false)
@@ -131,6 +134,8 @@ impl Panel {
         let renderer = GlassRenderer::new(&gpu, surface, 64, 64, lang.code())?;
         let mut panel = Panel {
             matte: false,
+            #[cfg(test)]
+            picture: None,
             scale: window.scale_factor(),
             window,
             hwnd,
@@ -195,6 +200,10 @@ impl Panel {
 
     /// Live glass: ask the capture for what is behind the card (cheap when it did not move).
     pub fn sync_capture(&self) {
+        // Tests give the backdrop themselves (`set_backdrop`): the real screen is never read.
+        if cfg!(test) {
+            return;
+        }
         if let Some(label) = &self.live {
             lucent_core::graphics::dxgi_capture::set_overlay_rect(label, self.hwnd.0 as isize, self.card_screen());
         }
@@ -219,13 +228,23 @@ impl Panel {
         let Some((inner, origin, lum)) = got else { return };
         // Live glass is excluded from screenshots: this line is the proof a card gets its capture.
         if cfg!(debug_assertions) && !self.is_live() {
-            eprintln!("lucent-obsidian: {label} first frame");
+            eprintln!("umbra: {label} first frame");
         }
         self.inner = inner;
         self.frame_origin = Some(origin);
         self.lum = lum;
         self.dirty = true;
         self.window.request_redraw();
+    }
+
+    /// Live glass over a given picture (BGRA) instead of the desktop, the card's top-left at `at` in it.
+    #[cfg(test)]
+    pub fn set_backdrop(&mut self, w: u32, h: u32, bgra: &[u8], at: (f32, f32)) {
+        self.renderer.upload(w, h, bgra);
+        let (v, s) = (self.shape(), self.scale as f32);
+        self.inner = [at.0 + v[0] * s, at.1 + v[1] * s, v[2] * s, v[3] * s];
+        self.lum = crate::pill_luminance(bgra, w, self.inner.map(|x| x.max(0.0) as u32)).0;
+        self.live = Some("picture".into());
     }
 
     /// Turn live glass on (a capture label) or off (back to the flat frame).
@@ -486,6 +505,11 @@ impl Panel {
         let (vw, vh) = (fw * self.zoom, fh * self.zoom);
         let viewport = [v[0] * s + (fw - vw) / 2.0, v[1] * s + (fh - vh) / 2.0, vw, vh];
         let glass = GlassDraw { look, hover: Hover::default(), viewport, inner: self.inner };
+        #[cfg(test)]
+        {
+            let (w, h) = ((win.0 * s).round() as u32, (win.1 * s).round() as u32);
+            self.picture = self.renderer.picture((w, h), &glass, &[], &p.quads, &p.texts, (p.quads.len(), p.texts.len())).map(|px| (w, h, px));
+        }
         if self.shown {
             let scene = (glass, crate::content_hash(&p.quads, &p.texts));
             if self.dirty || self.last_scene.as_ref() != Some(&scene) {

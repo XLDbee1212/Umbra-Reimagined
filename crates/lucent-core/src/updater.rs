@@ -1,5 +1,5 @@
 //! Updates of the native app, Tauri-free: a manifest shaped like the Tauri updater's `latest.json`, with the
-//! installer's SHA-256 beside its minisign signature, read from this repository's releases. Signed with the same key as the Tauri releases.
+//! installer's SHA-256 beside its minisign signature, read from this repository's releases. Signed with Umbra's own key.
 //!
 //! Only on demand (Settings › About); nothing here loops. The caller restores the taskbar, runs the verified
 //! installer and exits (`installer_args`). The minisign check is the caller's (`download`'s `signed`), so this crate
@@ -12,9 +12,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 /// The manifest: an asset of the latest GitHub release.
-pub const FEED: &str = "https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/latest/download/latest.json";
-/// `plugins.updater.pubkey` of src-tauri/tauri.conf.json (minisign key id A6F52293A5FCBBB1).
-pub const PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE2RjUyMjkzQTVGQ0JCQjEKUldTeHUveWxreUwxcG9sVElUNmU3dUwvL2x0UjU2bS94Z2xKNlQxOXpYL051Y1pjZUw1blZpNXcK";
+pub const FEED: &str = "https://github.com/XLDbee1212/Umbra-Reimagined/releases/latest/download/latest.json";
+/// Umbra's own minisign public key (`tauri signer generate`): the private half is never in this repository.
+pub const PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY5QUVGNTIzNTVFRDMzNTQKUldSVU0rMVZJL1d1K2RUSnRTdHZ1UG9HRlIrVlFZeFRVejhzSS94aitlL2tVeHlTVkIrWlZnT0wK";
 /// The manifest's platform entry.
 const PLATFORM: &str = "windows-x86_64";
 
@@ -78,7 +78,7 @@ fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(600))
-        .user_agent(concat!("LucentObsidian/", env!("CARGO_PKG_VERSION"), " (Windows)"))
+        .user_agent(concat!("UmbraReimagined/", env!("CARGO_PKG_VERSION"), " (Windows)"))
         .build()
         .map_err(|e| e.to_string())
 }
@@ -112,10 +112,10 @@ pub async fn check(current: &str) -> Result<Option<Release>, CheckError> {
     Ok(newer(current, &r.version).then_some(r))
 }
 
-/// `%TEMP%\LucentObsidian_<version>_x64-setup.exe`.
+/// `%TEMP%\UmbraReimagined_<version>_x64-setup.exe`.
 pub fn download_path(version: &str) -> PathBuf {
     let safe: String = version.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')).collect();
-    std::env::temp_dir().join(format!("LucentObsidian_{safe}_x64-setup.exe"))
+    std::env::temp_dir().join(format!("UmbraReimagined_{safe}_x64-setup.exe"))
 }
 
 /// Downloads the installer, reporting `(received, total)` as it comes, then checks its SHA-256 and, with `signed`,
@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn the_manifest_needs_a_complete_windows_entry() {
-        let ok = format!(r#"{{"version":"v0.2.0","notes":"Faster","pub_date":"2026-12-06T10:00:00Z","platforms":{{"windows-x86_64":{{"url":"https://x/LucentObsidian_0.2.0_x64-setup.exe","signature":"c2ln","sha256":"{}"}}}}}}"#, SHA.to_uppercase());
+        let ok = format!(r#"{{"version":"v0.2.0","notes":"Faster","pub_date":"2026-12-06T10:00:00Z","platforms":{{"windows-x86_64":{{"url":"https://x/UmbraReimagined_0.2.0_x64-setup.exe","signature":"c2ln","sha256":"{}"}}}}}}"#, SHA.to_uppercase());
         let r = parse(&ok).unwrap();
         assert_eq!((r.version.as_str(), r.notes.as_str(), r.sha256.as_str()), ("0.2.0", "Faster", SHA));
         assert!(parse(r#"{"version":"0.2.0","platforms":{"windows-x86_64":{"url":"u","signature":"s"}}}"#).is_err());
@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn downloads_are_named_after_the_installer() {
-        assert!(download_path("0.2.0").ends_with("LucentObsidian_0.2.0_x64-setup.exe"));
-        assert!(download_path("..\\..\\evil").ends_with("LucentObsidian_....evil_x64-setup.exe"));
+        assert!(download_path("0.2.0").ends_with("UmbraReimagined_0.2.0_x64-setup.exe"));
+        assert!(download_path("..\\..\\evil").ends_with("UmbraReimagined_....evil_x64-setup.exe"));
     }
 }

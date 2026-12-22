@@ -162,7 +162,12 @@ impl Island {
         panel.sync_capture();
         // The music player stays over every other app.
         crate::overlay::keep_on_top(panel.hwnd, true);
-        Ok(Island { panel, data: Data::default(), grip: [0.0; 4], dragged: false, save_at: None, asked: String::new(), asked_wait: None, lyrics: Vec::new(), lyric_pos: Default::default(), lyric_hold_until: None, line_on: None, line_prev: String::new(), line_at: None, lyrics_pause: Default::default(), vol: Default::default(), hold: None, moved: false, big: false, shown: Value::Null, leaving: None, swap_at: None, dir: 1.0, waiting: None })
+        Ok(Island::with_panel(panel, false))
+    }
+
+    /// The player drawn in `panel`, small or large.
+    pub fn with_panel(panel: Panel, big: bool) -> Island {
+        Island { panel, data: Data::default(), grip: [0.0; 4], dragged: false, save_at: None, asked: String::new(), asked_wait: None, lyrics: Vec::new(), lyric_pos: Default::default(), lyric_hold_until: None, line_on: None, line_prev: String::new(), line_at: None, lyrics_pause: Default::default(), vol: Default::default(), hold: None, moved: false, big, shown: Value::Null, leaving: None, swap_at: None, dir: 1.0, waiting: None }
     }
 
     fn media(&self) -> &Value {

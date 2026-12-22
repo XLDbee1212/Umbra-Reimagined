@@ -105,7 +105,7 @@ pub async fn fetch_for(source: &str, artist: &str, title: &str, album: &str, dur
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(12))
-        .user_agent(concat!("LucentObsidian/", env!("CARGO_PKG_VERSION"), " (Windows)"))
+        .user_agent(concat!("UmbraReimagined/", env!("CARGO_PKG_VERSION"), " (Windows)"))
         .build()
         .map_err(|e| e.to_string())?;
 

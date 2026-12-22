@@ -15,7 +15,7 @@ per the project's convention).
 
 ## The perf log
 
-`LUCENT_PERF=1` makes the app append to `%APPDATA%\lucent-obsidian\perf.log`:
+`LUCENT_PERF=1` makes the app append to `%APPDATA%\umbra-reimagined\perf.log`:
 
 ```
 dock dock on NVIDIA GeForce RTX 5070 (DiscreteGpu) choice=Auto scanout=Some((4318, 12036))

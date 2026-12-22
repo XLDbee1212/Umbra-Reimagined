@@ -289,7 +289,7 @@ fn watch_errors(device: &wgpu::Device) {
     // wgpu's default answer to an error is a panic, which took the whole bar down (« Out of Memory » behind a game):
     // the error is written down and the next frame tries again.
     device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| {
-        let line = format!("lucent-obsidian: GPU error: {e}");
+        let line = format!("umbra: GPU error: {e}");
         eprintln!("{line}");
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if let Some(log) = ERROR_LOG.get().filter(|_| LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20) {
@@ -301,7 +301,7 @@ fn watch_errors(device: &wgpu::Device) {
         if reason == wgpu::DeviceLostReason::Unknown {
             DEVICE_LOST.store(true, std::sync::atomic::Ordering::Relaxed);
             if let Some(log) = ERROR_LOG.get() {
-                log(&format!("lucent-obsidian: GPU device lost: {msg}"));
+                log(&format!("umbra: GPU device lost: {msg}"));
             }
         }
     });
@@ -382,7 +382,7 @@ impl Gpu {
                 match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("lucent"), required_limits: limits, memory_hints: wgpu::MemoryHints::MemoryUsage, ..Default::default() })) {
                     Ok((device, queue)) => {
                         device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| {
-                            eprintln!("lucent-obsidian: GPU probe error: {e}");
+                            eprintln!("umbra: GPU probe error: {e}");
                         }));
                         let ui = ui::Shared::new(&device, wgpu::TextureFormat::Bgra8Unorm);
                         let software = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
@@ -391,7 +391,7 @@ impl Gpu {
                         if !software && ui::draws(&device, &queue, &ui) == Some(false) {
                             let line = format!("{}: accepts Direct3D 12 and draws nothing", adapter.get_info().name);
                             if let Some(log) = ERROR_LOG.get() {
-                                log(&format!("lucent-obsidian: {line}"));
+                                log(&format!("umbra: {line}"));
                             }
                             errors.push(line);
                             blank.get_or_insert((adapter, device, queue, ui));
@@ -409,7 +409,7 @@ impl Gpu {
         };
         watch_errors(&device);
         if !errors.is_empty() {
-            eprintln!("lucent-obsidian: GPU fallback to {} after: {}", adapter.get_info().name, errors.join("; "));
+            eprintln!("umbra: GPU fallback to {} after: {}", adapter.get_info().name, errors.join("; "));
         }
         let info = adapter.get_info();
         let is_software = info.device_type == wgpu::DeviceType::Cpu;
@@ -812,9 +812,67 @@ impl GlassRenderer {
                 return false;
             }
         };
-        let (fw, fh) = (frame.texture.width().max(1), frame.texture.height().max(1));
-        let (tw, th) = (fw as f32, fh as f32);
+        let size = (frame.texture.width().max(1), frame.texture.height().max(1));
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let encoder = self.encode(&view, size, glass, cards, quads, texts, over);
+        self.queue.submit([encoder.finish()]);
+        self.staged = 0;
+        self.queue.present(frame);
+        if suboptimal {
+            self.surface.configure(&self.device, &self.config);
+        }
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        self.text.trim();
+        true
+    }
+
+    /// What `render` would present in a window of `size` px, read back instead: premultiplied RGBA8 rows, tightly packed
+    /// (the README's pictures, `readme_pictures.rs`). None without a backdrop, or when the read fails.
+    pub fn picture(&mut self, size: (u32, u32), glass: &GlassDraw, cards: &[GlassDraw], quads: &[Quad], texts: &[TextDraw], over: (usize, usize)) -> Option<Vec<u8>> {
+        self.source.as_ref()?;
+        let extent = wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("picture"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let row = size.0 * 4;
+        let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let read = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("picture"), size: (padded * size.1) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.encode(&view, size, glass, cards, quads, texts, over);
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &read, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: None } },
+            extent,
+        );
+        let index = self.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        read.map_async(wgpu::MapMode::Read, .., move |r| {
+            let _ = tx.send(r.is_ok());
+        });
+        self.device.poll(wgpu::PollType::Wait { submission_index: index, timeout: Some(std::time::Duration::from_secs(10)) }).ok()?;
+        if !rx.try_recv().ok()? {
+            return None;
+        }
+        let mut pixels: Vec<u8> = read.get_mapped_range(..).ok()?.chunks_exact(padded as usize).flat_map(|r| r[..row as usize].to_vec()).collect();
+        read.unmap();
+        if self.config.format == wgpu::TextureFormat::Bgra8Unorm {
+            pixels.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+        }
+        Some(pixels)
+    }
+
+    /// Record one frame into `view`, `fw` x `fh` px.
+    #[allow(clippy::too_many_arguments)]
+    fn encode(&mut self, view: &wgpu::TextureView, (fw, fh): (u32, u32), glass: &GlassDraw, cards: &[GlassDraw], quads: &[Quad], texts: &[TextDraw], over: (usize, usize)) -> wgpu::CommandEncoder {
+        let (tw, th) = (fw as f32, fh as f32);
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("glass") });
         let need_blur = |g: &GlassDraw| !g.look.hollow && g.look.frost.pure < 1.0 && g.look.opacity > 0.0;
         if need_blur(glass) {
@@ -851,7 +909,7 @@ impl GlassRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
@@ -873,15 +931,7 @@ impl GlassRenderer {
                 self.text.draw(&mut pass, layer);
             }
         }
-        self.queue.submit([encoder.finish()]);
-        self.staged = 0;
-        self.queue.present(frame);
-        if suboptimal {
-            self.surface.configure(&self.device, &self.config);
-        }
-        let _ = self.device.poll(wgpu::PollType::Poll);
-        self.text.trim();
-        true
+        encoder
     }
 }
 

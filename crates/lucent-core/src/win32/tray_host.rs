@@ -545,7 +545,7 @@ fn create_host(real: HWND) {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             w!("Shell_TrayWnd"),
-            w!("Lucent tray host"),
+            w!("Umbra tray host"),
             WS_POPUP,
             rect.left,
             rect.top,
@@ -567,7 +567,7 @@ fn create_host(real: HWND) {
             raise(hwnd, real);
             ask_for_icons(real);
         }
-        Err(err) => eprintln!("[lucent] could not create the tray host: {err}"),
+        Err(err) => eprintln!("[umbra] could not create the tray host: {err}"),
     }
 }
 
@@ -679,7 +679,7 @@ pub fn start(app: HostRef) {
             ..Default::default()
         };
         if RegisterClassW(&wc) == 0 {
-            eprintln!("[lucent] could not register the tray host class");
+            eprintln!("[umbra] could not register the tray host class");
             return;
         }
         tick();
@@ -694,7 +694,7 @@ pub fn start(app: HostRef) {
         }
     });
     if let Err(err) = spawned {
-        eprintln!("[lucent] could not start the tray host: {err}");
+        eprintln!("[umbra] could not start the tray host: {err}");
     }
 }
 

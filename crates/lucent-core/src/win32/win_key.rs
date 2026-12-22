@@ -17,7 +17,7 @@
 //! the dock focused our in-process hook saw no Win press, another process's hook saw it), so the press that should
 //! close the open menu went to Windows Start. The helper posts each toggle to the dock process's `lucent-winkey`
 //! thread, which brings the dock forward and calls the app's press handler (`set_handler`: the Tauri app emits
-//! `winkey:press`, lucent-obsidian toggles its native Start menu).
+//! `winkey:press`, umbra-reimagined toggles its native Start menu).
 //!
 //! **Native Start already open** (`native_start_open`): the hook never takes the press over while Windows' own Start
 //! (or its search box) is the foreground window, so a second Win press closes it as usual and the Lucent menu never
@@ -402,7 +402,7 @@ fn start_or_stop(dock: Option<HWND>) {
                     let _ = helper.wait();
                 }
             }
-            Err(err) => eprintln!("[lucent] could not start the Windows key helper: {err}"),
+            Err(err) => eprintln!("[umbra] could not start the Windows key helper: {err}"),
         }
         let _ = HOOK_THREAD.compare_exchange(tid, 0, Ordering::SeqCst, Ordering::SeqCst);
     });
@@ -700,7 +700,7 @@ fn let_dock_forward(front: bool) {
 
 /// Not while Windows' own Start is open (the press closes it), and only when our replayed Win press can reach the
 /// foreground window (UIPI drops input into an elevated one). Over a fullscreen app too: the dock comes forward
-/// over it (lucent-obsidian shows its hidden bar for the menu).
+/// over it (umbra-reimagined shows its hidden bar for the menu).
 fn can_take_over() -> bool {
     REPLAY_LOST.load(Ordering::SeqCst) < REPLAY_TRIES && !native_start_open() && foreground_accepts_input()
 }
@@ -1030,7 +1030,7 @@ mod tests {
     fn only_the_start_and_search_hosts_count_as_native_start() {
         assert!(is_start_host(r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe"));
         assert!(is_start_host("SearchHost.exe") && is_start_host("searchapp.exe"));
-        assert!(!is_start_host(r"C:\Windows\explorer.exe") && !is_start_host("lucent-obsidian.exe") && !is_start_host(""));
+        assert!(!is_start_host(r"C:\Windows\explorer.exe") && !is_start_host("umbra-reimagined.exe") && !is_start_host(""));
     }
 
     #[test]

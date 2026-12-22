@@ -1,0 +1,35 @@
+// Icon, manifest (Common Controls v6, Windows 8.1 / 10 / 11, asInvoker) and version info of umbra-reimagined.exe.
+// The icon comes from scripts/gen_icon.py.
+#include <winver.h>
+
+1 ICON "umbra-reimagined.ico"
+1 24 "umbra-reimagined.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION VER_MAJOR, VER_MINOR, VER_PATCH, 0
+PRODUCTVERSION VER_MAJOR, VER_MINOR, VER_PATCH, 0
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE 0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "bee_1212"
+      VALUE "FileDescription", "Umbra Reimagined"
+      VALUE "FileVersion", VER_STRING
+      VALUE "InternalName", "umbra-reimagined"
+      VALUE "LegalCopyright", "Copyright (c) 2026 bee_1212. Based on Lucent Obsidian, Copyright (c) 2026 Ayoub-Yone. MIT License."
+      VALUE "OriginalFilename", "umbra-reimagined.exe"
+      VALUE "ProductName", "Umbra Reimagined"
+      VALUE "ProductVersion", VER_STRING
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

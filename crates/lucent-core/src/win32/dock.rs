@@ -1,4 +1,4 @@
-//! Dock rules shared by the Tauri dock and lucent-obsidian: the docked edge, the foreground-only
+//! Dock rules shared by the Tauri dock and umbra-reimagined: the docked edge, the foreground-only
 //! fullscreen rule (`should_hide_for`) and the pure auto-hide / edge-dwell / stale-hold state machines.
 //! Moved from src-tauri's `window_manager`, which re-exports them; their tests stay there.
 

@@ -320,17 +320,17 @@ static STA: Lazy<Mutex<Option<std::sync::mpsc::Sender<StaJob>>>> = Lazy::new(|| 
         .spawn(move || {
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
             if hr.is_err() && hr != RPC_E_CHANGED_MODE {
-                eprintln!("[lucent] shell STA init failed: {hr:?}");
+                eprintln!("[umbra] shell STA init failed: {hr:?}");
             }
             for job in rx {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
-                    super::exit_log("[lucent] shell STA job panicked (recovered)");
+                    super::exit_log("[umbra] shell STA job panicked (recovered)");
                 }
             }
             unsafe { CoUninitialize() };
         });
     if let Err(err) = spawned {
-        super::exit_log(&format!("[lucent] spawn shell STA thread failed: {err}"));
+        super::exit_log(&format!("[umbra] spawn shell STA thread failed: {err}"));
         Mutex::new(None)
     } else {
         Mutex::new(Some(tx))
@@ -1434,7 +1434,7 @@ fn activation_for_state(hwnd: HWND, foreground: HWND, minimized: bool) -> Activa
     }
 }
 
-/// The click's effect on `hwnd`; Err once the window is gone. Shared by the Tauri dock (genie) and lucent-obsidian.
+/// The click's effect on `hwnd`; Err once the window is gone. Shared by the Tauri dock (genie) and umbra-reimagined.
 /// Read from the actual foreground: the last window outside Lucent stays highlighted in the dock while a Lucent window
 /// (Settings, search) has the focus, and a click on it then means « go back to it », not « minimize ».
 pub fn activation(hwnd: HWND) -> Result<Activation, String> {

@@ -466,7 +466,7 @@ pub fn start_login(app: &HostRef, provider: &str) -> Result<impl std::future::Fu
     let has_npx = which(&["npx.cmd", "npx.exe"]).is_some();
     let command = login_command(provider, find_cli(provider).as_ref(), has_npx)
         .ok_or("CLI introuvable : installez Node.js (npx) ou la CLI officielle du fournisseur")?;
-    apps_enum::shell_open("cmd.exe", Some(&format!("/k title Lucent - {} & {command}", p.name)))?;
+    apps_enum::shell_open("cmd.exe", Some(&format!("/k title Umbra - {} & {command}", p.name)))?;
 
     let baseline = path.as_ref().and_then(modified);
     let app = app.clone();

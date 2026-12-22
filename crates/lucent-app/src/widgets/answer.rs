@@ -430,7 +430,7 @@ fn tweak(q: &str, lang: Lang) -> Vec<Answer> {
     let mut out = Vec::new();
     let t = |title: String, sub: &str, tweak: Tweak| Answer::Tweak { title, sub: sub.into(), tweak };
     let colon = if lang == Lang::Fr { " : " } else { ": " };
-    let sub = bi(lang, "Réglage de Lucent", "Lucent setting");
+    let sub = bi(lang, "Réglage d'Umbra", "Umbra setting");
     if has(&["dock size", "taille du dock", "taille dock", "bar size", "taille de la barre", "dock height", "hauteur du dock"]) {
         let size = match number(&f) {
             Some(n) if n <= 25.0 => Some("xs"),

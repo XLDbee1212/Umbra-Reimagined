@@ -529,7 +529,7 @@ mod tests {
             let looks: std::collections::HashSet<_> = ids.iter().map(|&id| fonts.db().face(id).map(|f| (f.families[0].0.clone(), f.weight))).collect();
             assert_eq!(looks.len(), 1, "{text}: {looks:?}");
         }
-        assert!(!has_han("Welcome to Lucent") && !has_han("العربية") && !has_han("한국어"));
+        assert!(!has_han("Welcome to Umbra") && !has_han("العربية") && !has_han("한국어"));
     }
 }
 

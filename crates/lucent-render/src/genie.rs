@@ -14,7 +14,7 @@ fn perf(line: &str) {
     }
     static F: OnceLock<Option<std::fs::File>> = OnceLock::new();
     let f = F.get_or_init(|| {
-        let dir = std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("lucent-obsidian");
+        let dir = std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("umbra-reimagined");
         std::fs::create_dir_all(&dir).ok()?;
         std::fs::OpenOptions::new().create(true).append(true).open(dir.join("perf.log")).ok()
     });

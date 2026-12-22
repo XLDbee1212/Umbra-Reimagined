@@ -134,8 +134,8 @@ impl DockWidget for Hub {
         y += 24.0;
         let hint = lucent_core::i18n::bi(
             cx.lang,
-            "Devant un jeu, le dock se retire de tous les écrans et Lucent passe en mode efficacité : rien n'est relevé, la mémoire est rendue à Windows.",
-            "With a game in front, the dock steps back on every screen and Lucent goes into efficiency mode: nothing is polled, its memory goes back to Windows.",
+            "Devant un jeu, le dock se retire de tous les écrans et Umbra passe en mode efficacité : rien n'est relevé, la mémoire est rendue à Windows.",
+            "With a game in front, the dock steps back on every screen and Umbra goes into efficiency mode: nothing is polled, its memory goes back to Windows.",
         );
         y += ui.wrapped(hint, 10.5, 400, r[0] + 4.0, r[2] - 8.0, y, 14.0, faint);
         y - r[1]

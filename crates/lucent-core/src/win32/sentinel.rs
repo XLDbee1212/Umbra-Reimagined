@@ -347,7 +347,7 @@ pub fn start(callback: Callback) {
             ) {
                 Ok(h) => h,
                 Err(err) => {
-                    eprintln!("[lucent] sentinel window creation failed: {err}");
+                    eprintln!("[umbra] sentinel window creation failed: {err}");
                     return;
                 }
             };
@@ -363,11 +363,11 @@ pub fn start(callback: Callback) {
                 MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
                 u32::from(b'R'),
             ) {
-                eprintln!("[lucent] could not register Ctrl+Alt+Shift+R: {err}");
+                eprintln!("[umbra] could not register Ctrl+Alt+Shift+R: {err}");
             }
             // Bug report: snapshot taken on the press, before anything opens (a glitch is still on screen).
             if let Err(err) = RegisterHotKey(Some(hwnd), HOTKEY_REPORT_ID, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, u32::from(b'B')) {
-                eprintln!("[lucent] could not register Ctrl+Alt+Shift+B: {err}");
+                eprintln!("[umbra] could not register Ctrl+Alt+Shift+B: {err}");
             }
 
             // Out of context: Windows posts the event to this thread's queue, nothing is loaded
@@ -433,6 +433,6 @@ pub fn start(callback: Callback) {
             let _ = DestroyWindow(hwnd);
         })
     {
-        super::exit_log(&format!("[lucent] spawn sentinel thread failed: {err}"));
+        super::exit_log(&format!("[umbra] spawn sentinel thread failed: {err}"));
     }
 }

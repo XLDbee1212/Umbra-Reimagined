@@ -572,7 +572,7 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
     let enumerator: IMMDeviceEnumerator = match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
         Ok(e) => e,
         Err(err) => {
-            eprintln!("[lucent] Core Audio unavailable: {err}");
+            eprintln!("[umbra] Core Audio unavailable: {err}");
             // Keep answering so commands fail fast instead of timing out.
             for (_, reply) in rx {
                 if let Some(reply) = reply {
@@ -616,7 +616,7 @@ pub fn start(sink: Sink) {
         return;
     }
     if let Err(err) = std::thread::Builder::new().name("lucent-audio".into()).spawn(move || run(rx)) {
-        super::exit_log(&format!("[lucent] spawn audio thread failed: {err}"));
+        super::exit_log(&format!("[umbra] spawn audio thread failed: {err}"));
     }
 }
 

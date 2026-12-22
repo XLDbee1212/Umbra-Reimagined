@@ -1131,7 +1131,7 @@ pub fn start(app: Sink) {
         .name("lucent-media".into())
         .spawn(move || run(app, rx, wake))
     {
-        super::exit_log(&format!("[lucent] spawn media thread failed: {err}"));
+        super::exit_log(&format!("[umbra] spawn media thread failed: {err}"));
     }
 }
 

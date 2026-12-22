@@ -1,15 +1,15 @@
-# Lucent Obsidian release: the size-optimized exe (profile `dist`: opt-level "z", thin LTO, stripped), its NSIS
-# installer LucentObsidian_<version>_x64-setup.exe and the installer's SHA-256.
+# Umbra Reimagined release: the size-optimized exe (profile `dist`: opt-level "z", thin LTO, stripped), its NSIS
+# installer UmbraReimagined_<version>_x64-setup.exe and the installer's SHA-256.
 #
-#   powershell -ExecutionPolicy Bypass -File lucent-optimized\scripts\build-release.ps1
+#   powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 #
-# -Sign also writes <setup>.sig (minisign, `npx tauri signer sign` with TAURI_SIGNING_PRIVATE_KEY[_PASSWORD] set, the
-# same key as the Tauri Lucent) and latest.json, the feed of the in-app updater (an asset of the latest release).
-# The same file, as latest.json of the Lucent repository's latest release, moves Lucent 2.x to Lucent Obsidian.
+# -Sign also writes <setup>.sig (minisign, `tauri signer sign` with the private key in -Key) and latest.json, the feed of
+# the in-app updater. Upload both files to the GitHub release named v<version>. The private key never goes in the repository.
 param(
     [switch]$SkipBuild,
     [switch]$Sign,
     [string]$Notes = "",
+    [string]$Key = (Join-Path $env:USERPROFILE ".umbra\umbra-updater.key"),
     [string]$MakeNsis = ""
 )
 $ErrorActionPreference = "Stop"
@@ -24,7 +24,7 @@ if (-not $SkipBuild) {
     cargo build --profile dist -p lucent-app --manifest-path $manifest
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 }
-$exe = Join-Path $target "dist\lucent-obsidian.exe"
+$exe = Join-Path $target "dist\umbra-reimagined.exe"
 if (-not (Test-Path $exe)) { throw "$exe not found" }
 
 if (-not $MakeNsis) {
@@ -35,7 +35,7 @@ if (-not (Test-Path $MakeNsis)) { throw "makensis not found (install NSIS 3 or p
 
 $outDir = Join-Path $target "dist\bundle\nsis"
 New-Item -ItemType Directory -Force $outDir | Out-Null
-$setup = Join-Path $outDir "LucentObsidian_${version}_x64-setup.exe"
+$setup = Join-Path $outDir "UmbraReimagined_${version}_x64-setup.exe"
 & $MakeNsis /V2 /INPUTCHARSET UTF8 "/DVERSION=$version" "/DEXE=$exe" "/DOUTFILE=$setup" (Join-Path $root "packaging\nsis\installer.nsi")
 if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
 
@@ -43,8 +43,11 @@ $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
 Set-Content -Path "$setup.sha256" -Value "$hash  $(Split-Path $setup -Leaf)" -Encoding ascii -NoNewline
 
 if ($Sign) {
-    npx --no-install tauri signer sign $setup
-    if ($LASTEXITCODE -ne 0) { throw "signing failed (TAURI_SIGNING_PRIVATE_KEY set?)" }
+    if (-not (Test-Path $Key)) { throw "signing key not found: $Key" }
+    # A key without a password is asked for one unless the variable exists.
+    if ($null -eq $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) { $env:CI = "true" }
+    npx --yes "@tauri-apps/cli@2" signer sign -f $Key $setup
+    if ($LASTEXITCODE -ne 0) { throw "signing failed" }
     $name = Split-Path $setup -Leaf
     $feed = [ordered]@{
         version  = $version
@@ -52,7 +55,7 @@ if ($Sign) {
         pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
         platforms = [ordered]@{
             "windows-x86_64" = [ordered]@{
-                url       = "https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/download/v$version/$name"
+                url       = "https://github.com/XLDbee1212/Umbra-Reimagined/releases/download/v$version/$name"
                 signature = (Get-Content -Raw "$setup.sig").Trim()
                 sha256    = $hash
             }

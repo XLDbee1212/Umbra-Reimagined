@@ -1,4 +1,4 @@
-//! lucent-obsidian: the Lucent dock without a WebView. Step 2a: Start button, pinned + running apps, hover
+//! umbra-reimagined: the Lucent dock without a WebView. Step 2a: Start button, pinned + running apps, hover
 //! magnification, click / drag / context menu, native text, right-to-left mirroring. Step 2b: a dock on every monitor,
 //! fullscreen hide and auto-hide, window preview cards, the GPU genie, single instance, the emergency hotkey and
 //! (opt-in) the Windows taskbar hidden with crash-proof restore.
@@ -11,7 +11,7 @@
 //! Otherwise nothing is submitted to the GPU. Step 3a: the widgets of the stored layout (`widgets`), fed by the
 //! core's push events and a demand-driven poller; a frame whose scene is identical to the last one is not presented.
 //!
-//! Usage: `lucent-obsidian [--monitor <index>] [--keep-taskbar] [--frost <0..1>] [--theme <id>] [--lang <code>]
+//! Usage: `umbra-reimagined [--monitor <index>] [--keep-taskbar] [--frost <0..1>] [--theme <id>] [--lang <code>]
 //! [--snapshot] [--test-pill] [--cpu-genie]`
 //! (`--monitor 0` = only the primary, then the others left to right; without it, one dock per monitor when
 //! « Dock sur tous les écrans » is on; Lucent's taskbar mode (hidden by default) applies unless `--keep-taskbar`;
@@ -58,6 +58,8 @@ mod picker;
 mod presets;
 mod settings;
 mod wizard;
+#[cfg(test)]
+mod readme_pictures;
 mod shell;
 mod switcher;
 mod toast;
@@ -621,6 +623,54 @@ pub(crate) fn ink_target(bg: f32, current: f32) -> f32 {
     if contrast_ratio(INK_L, bg + margin) > contrast_ratio(1.0, bg + margin) { 1.0 } else { 0.0 }
 }
 
+/// The bar's glass for this frame. `live`: it refracts the captured desktop, whose mean luminance behind the bar is `lum`.
+fn dock_look(d: &Dock, painted: Body, live: bool, test_pill: bool, lum: f32, scale: f64) -> Look {
+    let t = &d.theme;
+    let mut frost = frost_preset(&t.id, d.settings.glass_frost_level as f32);
+    frost.refraction *= d.settings.glass_refraction as f32;
+    let mut frost = bright_diffusion(frost, (10.0 * smoothstep(0.4, 0.8, lum)).round() / 10.0);
+    let mut body = [0.0; 3];
+    if test_pill {
+        frost.pure = 1.0;
+        body = [0.94, 0.5, 0.19];
+    } else if painted == Body::Pure {
+        frost.pure = 1.0;
+        body = [t.surface[0], t.surface[1], t.surface[2]];
+    }
+    // The cover backdrop (« Ambiance Musique » on a solid theme): the glass refracts the cover itself (`upload_flat`),
+    // bulge included, with no white veil / rim lifting it (Frost White's glass did).
+    let colours = !d.settings.ambiance_cover && d.ambient.is_some() && !live;
+    if d.has_music_backdrop() || colours {
+        frost.pure = 0.0;
+        frost.tint = 0.0;
+        frost.rim *= 0.3;
+    }
+    // « Ambiance Musique » (the playing cover) wins over « Teinte du verre »; both colour the live glass only, and the
+    // cover's colours a solid theme that does not show the cover.
+    let tint = if live || colours { d.ambient.or_else(|| ui::theme::tint_palette(&d.settings.glass_tint)) } else { None };
+    Look {
+        frost,
+        radius: d.radius(),
+        pad: PAD,
+        dpr: scale as f32,
+        lum: lum.max(0.0),
+        body,
+        // Lucent's own switch decides: Windows' « Animation effects » is off on many tuned PCs and silently killed it.
+        bulge: if d.settings.glass_bulge { 1.0 } else { 0.0 },
+        edge_dir: if d.top() { -1.0 } else { 1.0 },
+        ambient: tint.unwrap_or([[1.0; 3]; 3]),
+        ambient_mix: if tint.is_some() { 1.0 } else { 0.0 },
+        // A solid theme keeps its own colour under the glow.
+        tint_fill: if tint.is_some() && !colours { 1.0 } else { 0.0 },
+        // « Mode Clear »: no bar background, the items carry their own capsules (dock.rs).
+        opacity: if d.settings.clear_mode { 0.0 } else { d.opacity() },
+        hollow: t.id == "transparent",
+        blob: d.melt_shape(),
+        blob_ext: d.melt_ext(),
+        reach: if d.dropping() { MELT_REACH } else if d.wave_active() { WAVE_REACH } else { 0.0 },
+    }
+}
+
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -671,7 +721,7 @@ fn exec_command(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>, host: Ho
     if matches!(cmd, Command::RunAsAdmin(_)) {
         widgets::act::report("run as administrator", result);
     } else if let Err(e) = result {
-        eprintln!("lucent-obsidian: {cmd:?} failed: {e}");
+        eprintln!("umbra: {cmd:?} failed: {e}");
     }
     let _ = wake.send(());
 }
@@ -973,7 +1023,7 @@ impl Bar {
         if let Some((origin, size, (lum, rel_lum))) = got {
             // Live glass is excluded from screenshots: this line is the proof a dock gets its capture.
             if cfg!(debug_assertions) && self.origin.is_none() {
-                eprintln!("lucent-obsidian: {} first frame {}x{}", self.label, size.0, size.1);
+                eprintln!("umbra: {} first frame {}x{}", self.label, size.0, size.1);
             }
             (self.origin, self.frame_size, self.lum_target, self.rel_lum_target) = (Some(origin), size, lum, rel_lum);
             self.card_lum = card_lum.unwrap_or(self.card_lum);
@@ -982,51 +1032,7 @@ impl Bar {
     }
 
     fn look(&self) -> Look {
-        let d = &self.dock;
-        let t = &d.theme;
-        let mut frost = frost_preset(&t.id, d.settings.glass_frost_level as f32);
-        frost.refraction *= d.settings.glass_refraction as f32;
-        let mut frost = bright_diffusion(frost, (10.0 * smoothstep(0.4, 0.8, self.lum)).round() / 10.0);
-        let mut body = [0.0; 3];
-        if self.test_pill {
-            frost.pure = 1.0;
-            body = [0.94, 0.5, 0.19];
-        } else if self.body == Body::Pure {
-            frost.pure = 1.0;
-            body = [t.surface[0], t.surface[1], t.surface[2]];
-        }
-        // The cover backdrop (« Ambiance Musique » on a solid theme): the glass refracts the cover itself (`upload_flat`),
-        // bulge included, with no white veil / rim lifting it (Frost White's glass did).
-        let colours = !d.settings.ambiance_cover && d.ambient.is_some() && !self.live();
-        if d.has_music_backdrop() || colours {
-            frost.pure = 0.0;
-            frost.tint = 0.0;
-            frost.rim *= 0.3;
-        }
-        // « Ambiance Musique » (the playing cover) wins over « Teinte du verre »; both colour the live glass only, and the
-        // cover's colours a solid theme that does not show the cover.
-        let tint = if self.live() || colours { d.ambient.or_else(|| ui::theme::tint_palette(&d.settings.glass_tint)) } else { None };
-        Look {
-            frost,
-            radius: d.radius(),
-            pad: PAD,
-            dpr: self.scale as f32,
-            lum: self.lum.max(0.0),
-            body,
-            // Lucent's own switch decides: Windows' « Animation effects » is off on many tuned PCs and silently killed it.
-            bulge: if d.settings.glass_bulge { 1.0 } else { 0.0 },
-            edge_dir: if d.top() { -1.0 } else { 1.0 },
-            ambient: tint.unwrap_or([[1.0; 3]; 3]),
-            ambient_mix: if tint.is_some() { 1.0 } else { 0.0 },
-            // A solid theme keeps its own colour under the glow.
-            tint_fill: if tint.is_some() && !colours { 1.0 } else { 0.0 },
-            // « Mode Clear »: no bar background, the items carry their own capsules (dock.rs).
-            opacity: if d.settings.clear_mode { 0.0 } else { d.opacity() },
-            hollow: t.id == "transparent",
-            blob: d.melt_shape(),
-            blob_ext: d.melt_ext(),
-            reach: if d.dropping() { MELT_REACH } else if d.wave_active() { WAVE_REACH } else { 0.0 },
-        }
+        dock_look(&self.dock, self.body, self.live(), self.test_pill, self.lum, self.scale)
     }
 
     /// The glass behind an open flyout / menu: the bar's, frosted deeper so a page of text reads over it.
@@ -1213,7 +1219,7 @@ impl Bar {
             if !self.renderer.render(&glass, &cards, &frame.quads, &frame.texts, frame.over) {
                 self.dirty = true;
                 if cfg!(debug_assertions) {
-                    eprintln!("lucent-obsidian: {} frame not presented", self.label);
+                    eprintln!("umbra: {} frame not presented", self.label);
                 }
             }
             // LUCENT_PERF=1: a dock frame that took long enough to compete with a genie on the same device.
@@ -1295,7 +1301,7 @@ impl Bar {
             self.thumbs = live;
             let items = self.thumbs.iter().map(|(h, r)| (*h, r.map(f64::from))).collect();
             if let Err(e) = window_previews::set_live(self.hwnd.0 as isize, self.scale, items) {
-                eprintln!("lucent-obsidian: live previews: {e}");
+                eprintln!("umbra: live previews: {e}");
             }
         }
     }
@@ -1596,7 +1602,7 @@ impl App {
         lucent_core::diagnostics::action("dock", "menu: undo");
         self.undoing = true;
         if let Err(e) = Db::open().map_err(|e| e.to_string()).and_then(|db| apps_enum::save_pins(&db, snap.pins)) {
-            eprintln!("lucent-obsidian: undo pins: {e}");
+            eprintln!("umbra: undo pins: {e}");
         }
         if snap.start_list != self.start_list {
             self.set_start_list(snap.start_list);
@@ -1697,7 +1703,7 @@ impl App {
         for p in self.pinned.iter().filter(|p| p.notch) {
             p.panel.redraw();
         }
-        lucent_core::win32::exit_log(&format!("lucent-obsidian: game mode {}", if on { "on, quiet" } else { "off" }));
+        lucent_core::win32::exit_log(&format!("umbra: game mode {}", if on { "on, quiet" } else { "off" }));
     }
 
     /// An icon a widget of dock `i` shows: from the decoded cache, else from the loader (it reaches every dock).
@@ -1742,7 +1748,7 @@ impl App {
             Need::ScreenTime => screen_time::start(self.host.clone()),
             Need::Clipboard => {
                 if let Err(e) = clipboard::ensure_started(&self.host) {
-                    eprintln!("lucent-obsidian: clipboard: {e}");
+                    eprintln!("umbra: clipboard: {e}");
                 }
             }
             Need::AppIndex => {
@@ -1774,7 +1780,7 @@ impl App {
         })
     }
 
-    /// Where a dock sits on `monitor`: its work area, or the whole monitor while lucent-obsidian hides the taskbar
+    /// Where a dock sits on `monitor`: its work area, or the whole monitor while umbra-reimagined hides the taskbar
     /// (then its own reserved band must not push it up).
     fn base(&self, monitor: &MonitorHandle) -> Option<(RECT, RECT)> {
         let (work, full) = overlay::areas(hmonitor(monitor))?;
@@ -1879,7 +1885,7 @@ impl App {
         dock.set_placement(base, r, monitor.scale_factor());
         let label = if index == 0 { MAIN.to_string() } else { format!("{MAIN}-{index}") };
         let attrs = Window::default_attributes()
-            .with_title("Lucent Obsidian")
+            .with_title("Umbra Reimagined")
             .with_transparent(true)
             .with_decorations(false)
             .with_resizable(false)
@@ -1931,7 +1937,7 @@ impl App {
             body
         };
         if gpu.is_software {
-            lucent_core::win32::exit_log(&format!("lucent-obsidian: dock {label} drawn by the processor, no graphics card could"));
+            lucent_core::win32::exit_log(&format!("umbra: dock {label} drawn by the processor, no graphics card could"));
             if self.body == Body::Live {
                 self.body = Body::Solid;
             }
@@ -2081,7 +2087,7 @@ impl App {
     /// later instead of closing Lucent at the first error. It still closes, the Windows taskbar back, when that lasts.
     fn retry_bars(&mut self, event_loop: &ActiveEventLoop, e: String) {
         self.bars_failed += 1;
-        lucent_core::win32::exit_log(&format!("lucent-obsidian: bars not made (try {}): {e}", self.bars_failed));
+        lucent_core::win32::exit_log(&format!("umbra: bars not made (try {}): {e}", self.bars_failed));
         if self.bars_failed >= BARS_TRIES {
             self.error = Some(e);
             return self.quit(event_loop, concat!("main.rs:", line!()));
@@ -2131,7 +2137,7 @@ impl App {
         }
         match switcher::Switcher::new(event_loop, &mut self.gpus, self.lang, exclude) {
             Ok(s) => self.switcher = Some(s),
-            Err(e) => eprintln!("lucent-obsidian: switcher: {e}"),
+            Err(e) => eprintln!("umbra: switcher: {e}"),
         }
     }
 
@@ -2302,7 +2308,7 @@ impl App {
         if std::mem::replace(&mut self.restarting, true) {
             return;
         }
-        lucent_core::win32::exit_log(&format!("lucent-obsidian: {why}"));
+        lucent_core::win32::exit_log(&format!("umbra: {why}"));
         if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(exe).arg(RESTART_FLAG).spawn();
         }
@@ -2416,7 +2422,7 @@ impl App {
     fn quit(&mut self, event_loop: &ActiveEventLoop, why: &str) {
         // Every way out leaves a line: a dock that « closes by itself » is read from here.
         let err = self.error.as_deref().map(|e| format!(": {e}")).unwrap_or_default();
-        lucent_core::win32::exit_log(&format!("lucent-obsidian: quit from {why}{err}"));
+        lucent_core::win32::exit_log(&format!("umbra: quit from {why}{err}"));
         if self.settings_save.is_some() {
             self.save_settings();
         }
@@ -2623,7 +2629,7 @@ impl App {
     fn set_start_list(&mut self, list: Option<Vec<serde_json::Value>>) {
         if let Some(l) = &list {
             if let Err(e) = self.host.db().kv_set("start_pins", &serde_json::Value::Array(l.clone()).to_string()) {
-                eprintln!("lucent-obsidian: start pins: {e}");
+                eprintln!("umbra: start pins: {e}");
             }
         }
         self.start_list = list;
@@ -2679,7 +2685,7 @@ impl App {
             }
             watch::Event::ReleaseHolds(i, hwnd) => {
                 let Some(bar) = self.bars.get_mut(i).filter(|b| b.hwnd.0 as isize == hwnd) else { return };
-                lucent_core::win32::exit_log(&format!("lucent-obsidian: dock {i} was held open, released"));
+                lucent_core::win32::exit_log(&format!("umbra: dock {i} was held open, released"));
                 bar.dock.dismiss();
                 bar.sync_hit(i, &self.watch);
                 bar.sync_thumbs();
@@ -2762,7 +2768,7 @@ impl App {
                     }
                     if stale || off {
                         let why = if stale { "its screen changed" } else { "Windows moved or sized it" };
-                        lucent_core::win32::exit_log(&format!("lucent-obsidian: dock {i} placed again ({why})"));
+                        lucent_core::win32::exit_log(&format!("umbra: dock {i} placed again ({why})"));
                         let bar = &mut self.bars[i];
                         bar.layout(base);
                         bar.refused = overlay::actual_rect(bar.hwnd).filter(|r| *r != bar.window_rect);
@@ -2853,7 +2859,7 @@ impl App {
                     spawned = true;
                     self.apply_ambient();
                 }
-                Err(e) => eprintln!("lucent-obsidian: live island: {e}"),
+                Err(e) => eprintln!("umbra: live island: {e}"),
             }
         }
         if let Some(is) = &mut self.island {
@@ -2946,7 +2952,7 @@ impl App {
         let (scale, exclude) = (bar.scale, self.panels_excluded());
         match picker::Picker::new(event_loop, &mut self.gpus, work, scale, items, self.lang, exclude) {
             Ok(p) => self.picker = Some(p),
-            Err(e) => eprintln!("lucent-obsidian: widget picker: {e}"),
+            Err(e) => eprintln!("umbra: widget picker: {e}"),
         }
     }
 
@@ -3142,7 +3148,7 @@ impl App {
         let exclude = self.panels_excluded();
         match pinned::Pinned::new(event_loop, &mut self.gpus, saved, &size, self.lang, exclude) {
             Ok(p) => self.pinned.push(p),
-            Err(e) => return eprintln!("lucent-obsidian: pinned widget {}: {e}", saved.item.widget),
+            Err(e) => return eprintln!("umbra: pinned widget {}: {e}", saved.item.widget),
         }
         // Locked before the lock was a setting (up to 3.0.20): the setting takes it over.
         if saved.notch && saved.locked && !self.settings.notch_locked {
@@ -3205,7 +3211,7 @@ impl App {
     fn save_pinned(&self) {
         let list: Vec<pinned::Saved> = self.pinned.iter().map(|p| p.saved()).collect();
         if let Err(e) = self.host.db().kv_set(pinned::KV, &pinned::to_json(&list)) {
-            eprintln!("lucent-obsidian: pinned widgets not saved: {e}");
+            eprintln!("umbra: pinned widgets not saved: {e}");
         }
     }
 
@@ -3307,14 +3313,14 @@ impl App {
     fn open_floater(&mut self, event_loop: &ActiveEventLoop, saved: &floating::Saved) {
         match floating::Floater::new(event_loop, &mut self.gpus, saved, self.lang) {
             Ok(f) => self.floaters.push(f),
-            Err(e) => eprintln!("lucent-obsidian: floating picture {}: {e}", saved.name),
+            Err(e) => eprintln!("umbra: floating picture {}: {e}", saved.name),
         }
     }
 
     fn save_floaters(&self) {
         let list: Vec<floating::Saved> = self.floaters.iter().map(|f| f.saved()).collect();
         if let Err(e) = self.host.db().kv_set("floating_pictures", &floating::to_json(&list)) {
-            eprintln!("lucent-obsidian: floating pictures not saved: {e}");
+            eprintln!("umbra: floating pictures not saved: {e}");
         }
     }
 
@@ -3427,7 +3433,7 @@ impl App {
                 }
                 self.settings_panel = Some(p);
             }
-            Err(e) => eprintln!("lucent-obsidian: settings: {e}"),
+            Err(e) => eprintln!("umbra: settings: {e}"),
         }
     }
 
@@ -3590,7 +3596,7 @@ impl App {
             settings::Do::Quit => self.quit(event_loop, concat!("main.rs:", line!())),
             settings::Do::Install(path) => {
                 // The installer starts from `main` once the taskbar is back and the mutex is released.
-                lucent_core::win32::exit_log(&format!("lucent-obsidian: update, installing {}", path.display()));
+                lucent_core::win32::exit_log(&format!("umbra: update, installing {}", path.display()));
                 self.install = Some(path);
                 self.quit(event_loop, concat!("main.rs:", line!()));
             }
@@ -3625,28 +3631,28 @@ impl App {
             settings::Do::ExportLayout(hwnd) => {
                 // Run the Win32 IFileSaveDialog off the winit event loop so the UI stays responsive.
                 let proxy = self.proxy.clone();
-                let title = lucent_core::i18n::bi(self.lang, "Exporter la disposition Lucent", "Export Lucent layout").to_string();
+                let title = lucent_core::i18n::bi(self.lang, "Exporter la disposition Umbra", "Export Umbra layout").to_string();
                 let _ = std::thread::Builder::new().name("lucent-export-dialog".into()).spawn(move || {
-                    match overlay::pick_save(hwnd, &title, "lucent-layout.json") {
+                    match overlay::pick_save(hwnd, &title, "umbra-layout.json") {
                         Ok(Some(path)) => {
                             let _ = proxy.send_event(UserEvent::PortableExport(path));
                         }
                         Ok(None) => {}
-                        Err(err) => lucent_core::win32::exit_log(&format!("lucent-obsidian: export dialog failed: {err}")),
+                        Err(err) => lucent_core::win32::exit_log(&format!("umbra: export dialog failed: {err}")),
                     }
                 });
             }
             settings::Do::ImportLayout(hwnd) => {
                 // Run the Win32 IFileOpenDialog off the winit event loop so the UI stays responsive.
                 let proxy = self.proxy.clone();
-                let title = lucent_core::i18n::bi(self.lang, "Importer une disposition Lucent", "Import Lucent layout").to_string();
+                let title = lucent_core::i18n::bi(self.lang, "Importer une disposition Umbra", "Import Umbra layout").to_string();
                 let _ = std::thread::Builder::new().name("lucent-import-dialog".into()).spawn(move || {
                     match overlay::pick_json(hwnd, &title) {
                         Ok(Some(path)) => {
                             let _ = proxy.send_event(UserEvent::PortableImport(path));
                         }
                         Ok(None) => {}
-                        Err(err) => lucent_core::win32::exit_log(&format!("lucent-obsidian: import dialog failed: {err}")),
+                        Err(err) => lucent_core::win32::exit_log(&format!("umbra: import dialog failed: {err}")),
                     }
                 });
             }
@@ -3915,7 +3921,7 @@ impl App {
         let (scale, exclude) = (bar.scale, self.panels_excluded());
         match wizard::Wizard::new(event_loop, &mut self.gpus, work, scale, self.lang, exclude) {
             Ok(w) => self.wizard = Some(w),
-            Err(e) => eprintln!("lucent-obsidian: setup wizard: {e}"),
+            Err(e) => eprintln!("umbra: setup wizard: {e}"),
         }
     }
 
@@ -3973,7 +3979,7 @@ impl App {
             s.language = stored.language.clone();
         }
         if let Err(e) = s.save(self.host.db()) {
-            eprintln!("lucent-obsidian: settings: {e}");
+            eprintln!("umbra: settings: {e}");
         }
     }
 
@@ -4000,7 +4006,7 @@ impl App {
                     ps.upsert(profiles::snapshot(self.host.db(), &a));
                 }
                 if let Err(e) = profiles::restore(self.host.db(), &target) {
-                    eprintln!("lucent-obsidian: profile: {e}");
+                    eprintln!("umbra: profile: {e}");
                     return;
                 }
                 ps.active = Some(name);
@@ -4012,7 +4018,7 @@ impl App {
             }
         }
         if let Err(e) = ps.save(self.host.db()) {
-            eprintln!("lucent-obsidian: profiles: {e}");
+            eprintln!("umbra: profiles: {e}");
         }
         if switched {
             let db = self.host.db();
@@ -4051,7 +4057,7 @@ impl App {
         // One screen's own layout, or the shared one.
         let key = self.edit_bar.checked_sub(1).and_then(|n| self.bars.get(n)).and_then(|b| self.layout_key(&b.monitor)).unwrap_or_else(|| "layout".into());
         if let Err(e) = self.host.db().kv_set(&key, &json) {
-            eprintln!("lucent-obsidian: layout: {e}");
+            eprintln!("umbra: layout: {e}");
         }
         if key == "layout" {
             for k in self.bars.iter().filter_map(|b| self.layout_key(&b.monitor)) {
@@ -4099,7 +4105,7 @@ impl App {
         let Some(anchor) = self.toast_anchor() else { return };
         let exclude = self.panels_excluded();
         if let Err(e) = self.toasts.push(event_loop, &mut self.gpus, t, anchor, self.lang, exclude) {
-            eprintln!("lucent-obsidian: toast: {e}");
+            eprintln!("umbra: toast: {e}");
         }
     }
 
@@ -4127,7 +4133,7 @@ impl App {
                 lucent_core::win32::notify::chime();
             }
             Ok(()) => {}
-            Err(e) => eprintln!("lucent-obsidian: quota notification: {e}"),
+            Err(e) => eprintln!("umbra: quota notification: {e}"),
         }
     }
 
@@ -4587,11 +4593,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Data(topic, v) if topic == "toast" => match serde_json::from_value::<toast::Toast>(v) {
                 Ok(t) => self.toast(event_loop, t),
-                Err(e) => eprintln!("lucent-obsidian: toast: {e}"),
+                Err(e) => eprintln!("umbra: toast: {e}"),
             },
             UserEvent::Data(topic, v) if topic == "update:install" => {
                 if let Some(path) = v.as_str() {
-                    lucent_core::win32::exit_log(&format!("lucent-obsidian: update, installing {path}"));
+                    lucent_core::win32::exit_log(&format!("umbra: update, installing {path}"));
                     self.install = Some(std::path::PathBuf::from(path));
                     self.quit(event_loop, concat!("main.rs:", line!()));
                 }
@@ -4605,7 +4611,7 @@ impl ApplicationHandler<UserEvent> for App {
                         self.sync_keys();
                     }
                     Some(e) if on => {
-                        eprintln!("lucent-obsidian: administrator key helper: {e}");
+                        eprintln!("umbra: administrator key helper: {e}");
                         // Refused: the switch goes back, with nothing to undo. A refused update keeps it, and is offered again.
                         if !widgets::data::flag(&v, "update") {
                             self.settings.admin_keys = false;
@@ -4835,7 +4841,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::PinsDropped(slot, pins) => {
                 if let Err(e) = self.pin_dropped(slot, pins) {
-                    eprintln!("lucent-obsidian: pin drop: {e}");
+                    eprintln!("umbra: pin drop: {e}");
                 }
             }
             UserEvent::JumpList(hwnd, id, groups) => {
@@ -5242,7 +5248,7 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(is) = self.island.as_mut().filter(|is| is.save_at.is_some_and(|t| now >= t)) {
             is.save_at = None;
             if let Err(e) = self.host.db().kv_set(island::KV_POS, &is.pos_json()) {
-                eprintln!("lucent-obsidian: island position: {e}");
+                eprintln!("umbra: island position: {e}");
             }
         }
         if self.prayer_due.is_some_and(|d| now >= d) {
@@ -5266,7 +5272,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         for (key, json) in self.automations.take_saves() {
             if let Err(e) = self.host.db().kv_set(key, &json) {
-                eprintln!("lucent-obsidian: {key}: {e}");
+                eprintln!("umbra: {key}: {e}");
             }
         }
         if !self.toasts.is_empty() {
@@ -5300,7 +5306,7 @@ impl ApplicationHandler<UserEvent> for App {
 fn start_media(name: &str) -> Option<Media> {
     let m = media::read(name).and_then(|(bytes, _)| ui::icons::load_media(&bytes, MEDIA_MAX_H)).filter(|m| !m.frames.is_empty());
     if m.is_none() {
-        eprintln!("lucent-obsidian: Start picture {name} unreadable, default mark shown");
+        eprintln!("umbra: Start picture {name} unreadable, default mark shown");
     }
     m
 }
@@ -5446,12 +5452,13 @@ fn set_autostart(on: bool) {
             if let Ok(exe) = std::env::current_exe() {
                 let v: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain([0]).collect();
                 let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
-                let _ = RegSetValueExW(key, w!("LucentObsidian"), None, REG_SZ, Some(bytes));
+                let _ = RegSetValueExW(key, w!("UmbraReimagined"), None, REG_SZ, Some(bytes));
             }
         } else {
-            let _ = RegDeleteValueW(key, w!("LucentObsidian"));
+            let _ = RegDeleteValueW(key, w!("UmbraReimagined"));
         }
-        // The app's former name: never two entries starting two copies.
+        // Lucent Obsidian's own entries (this app replaces it): never two entries starting two docks.
+        let _ = RegDeleteValueW(key, w!("LucentObsidian"));
         let _ = RegDeleteValueW(key, w!("LucentOptimized"));
         let _ = RegCloseKey(key);
     }
@@ -5465,12 +5472,12 @@ fn main() {
         return win_key::run_helper(&args[1..]);
     }
     // Own settings / layout / db, apart from the Tauri Lucent's.
-    lucent_core::storage::db::set_data_folder("lucent-obsidian");
+    lucent_core::storage::db::set_data_folder("umbra-reimagined");
     overlay::start_float_keeper();
     // Every panic reaches exit.log, also when Lucent (Tauri) owns the taskbar and the crash guards are not armed.
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        lucent_core::win32::exit_log(&format!("lucent-obsidian: panic: {info}"));
+        lucent_core::win32::exit_log(&format!("umbra: panic: {info}"));
         previous(info);
     }));
     // The guardian copy of this exe (`--lucent-guardian <pid>`) only waits and repairs.
@@ -5493,7 +5500,7 @@ fn main() {
     let options = match parse_args() {
         Ok(o) => o,
         Err(err) => {
-            eprintln!("lucent-obsidian: {err}");
+            eprintln!("umbra: {err}");
             std::process::exit(2);
         }
     };
@@ -5504,9 +5511,11 @@ fn main() {
         let _ = std::env::set_current_dir(home);
     }
     let Some(instance) = shell::single_instance() else {
-        eprintln!("lucent-obsidian: already running");
+        eprintln!("umbra: already running");
         return;
     };
+    // First start: the settings of Lucent Obsidian, which the mutex above says is closed (its database is whole).
+    lucent_core::storage::db::seed_data_folder();
     // WinGloss / WinGlass -> Lucent: copies the old data folder when %APPDATA%\lucent does not exist yet (Tauri parity,
     // invariant 4b), before anything opens it.
     lucent_core::storage::db::migrate_legacy_data();
@@ -5514,7 +5523,7 @@ fn main() {
     let db = match Db::open() {
         Ok(db) => db,
         Err(e) => {
-            eprintln!("lucent-obsidian: {e} (lucent.db)");
+            eprintln!("umbra: {e} (lucent.db)");
             std::process::exit(1);
         }
     };
@@ -5689,7 +5698,7 @@ fn main() {
         // Taskbar restored by `quit`, windows gone: free the mutex so the new version can start, then hand over.
         drop(instance);
         if let Err(e) = lucent_core::updater::launch_installer(&path) {
-            lucent_core::win32::exit_log(&format!("lucent-obsidian: update installer failed to start: {e}"));
+            lucent_core::win32::exit_log(&format!("umbra: update installer failed to start: {e}"));
             // Smart App Control or an antivirus refused it: start this version again rather than leave no bar at all.
             if let Ok(exe) = std::env::current_exe() {
                 let _ = std::process::Command::new(exe).spawn();
@@ -5699,8 +5708,8 @@ fn main() {
     }
     drop(instance);
     if let Some(err) = error {
-        eprintln!("lucent-obsidian: {err}");
-        lucent_core::win32::exit_log(&format!("lucent-obsidian: stopped: {err}"));
+        eprintln!("umbra: {err}");
+        lucent_core::win32::exit_log(&format!("umbra: stopped: {err}"));
         std::process::exit(1);
     }
 }

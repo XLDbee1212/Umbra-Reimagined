@@ -30,7 +30,7 @@ pub fn spawn() {
             .creation_flags(CREATE_NO_WINDOW.0 | DETACHED_PROCESS.0)
             .spawn();
         if let Err(err) = result {
-            eprintln!("[lucent] could not start taskbar guardian: {err}");
+            eprintln!("[umbra] could not start taskbar guardian: {err}");
         }
     });
 }
@@ -73,7 +73,7 @@ use super::exit_log;
 
 /// The Tauri app's mutex. Its name predates both renames: WinGlass, WinGloss and Lucent never run side by side.
 pub const TAURI_MUTEX: &str = r"Global\WinGlassSingleInstanceMutex";
-/// lucent-obsidian's own mutex: one native dock per session. Former name kept, so it never runs beside an old copy.
+/// umbra-reimagined's own mutex: one native dock per session. Former name kept, so it never runs beside an old copy.
 pub const OPTIMIZED_MUTEX: &str = r"Local\LucentOptimizedSingleInstance";
 
 /// Keeps the named mutex alive until dropped.
@@ -140,7 +140,7 @@ pub fn install_crash_guards() {
         }));
         unsafe {
             if let Err(err) = SetConsoleCtrlHandler(Some(console_ctrl_handler), true) {
-                eprintln!("[lucent] SetConsoleCtrlHandler failed: {err}");
+                eprintln!("[umbra] SetConsoleCtrlHandler failed: {err}");
             }
         }
     });

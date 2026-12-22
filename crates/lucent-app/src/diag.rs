@@ -111,7 +111,7 @@ pub fn snapshot(host: &HostRef, trigger: &str) -> Value {
     let mut v = json!({
         "capturedAt": chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z").to_string(),
         "trigger": trigger,
-        "lucentObsidian": {
+        "umbraReimagined": {
             "version": env!("CARGO_PKG_VERSION"),
             "build": if cfg!(debug_assertions) { "debug" } else { "release" },
             "arch": std::env::consts::ARCH,
@@ -141,7 +141,7 @@ pub fn snapshot(host: &HostRef, trigger: &str) -> Value {
 
 /// Windows' Save dialog over Settings, then the snapshot written there and a toast that opens it.
 pub fn export(host: &HostRef, owner: isize, lang: Lang) -> Result<(), String> {
-    let name = format!("lucent-obsidian-diagnostics-{}.json", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+    let name = format!("umbra-reimagined-diagnostics-{}.json", chrono::Local::now().format("%Y%m%d-%H%M%S"));
     let Some(path) = crate::overlay::pick_save(owner, tr(lang, Text::DiagExport), &name)? else { return Ok(()) };
     let text = serde_json::to_string_pretty(&snapshot(host, "settings")).map_err(|e| e.to_string())?;
     diagnostics::write(&path, &text)?;

@@ -49,14 +49,13 @@ const FLASH: Duration = Duration::from_millis(1400);
 /// City / mosque search starts this long after the last key.
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
-pub const SUPPORT_URL: &str = "https://ko-fi.com/ayoubyone";
-pub const ISSUES_URL: &str = "https://github.com/Ayoub-Yone/Lucent-Obsidian/issues/new";
-pub const DISCORD_URL: &str = "https://discord.gg/y2U57CQ5CC";
-pub const GITHUB_URL: &str = "https://github.com/Ayoub-Yone/Lucent-Obsidian";
-/// Discord's own app icon (its installer's app.ico), an icon key like the tab icons.
-pub const DISCORD_ICON: &str = "settings:discord";
-const CREDITS_URL: &str = "https://github.com/Ayoub-Yone/Lucent-Obsidian/blob/main/CREDITS.md";
-const THANKS_URL: &str = "https://github.com/Ayoub-Yone/Lucent-Obsidian#thanks";
+/// Lucent Obsidian, the project this one is a remake of, and its author's Ko-fi.
+pub const ORIGINAL_URL: &str = "https://github.com/Ayoub-Yone/Lucent-Obsidian";
+const ORIGINAL_SUPPORT_URL: &str = "https://ko-fi.com/ayoubyone";
+pub const ISSUES_URL: &str = "https://github.com/XLDbee1212/Umbra-Reimagined/issues/new";
+pub const GITHUB_URL: &str = "https://github.com/XLDbee1212/Umbra-Reimagined";
+const CREDITS_URL: &str = "https://github.com/XLDbee1212/Umbra-Reimagined/blob/main/CREDITS.md";
+const THANKS_URL: &str = "https://github.com/XLDbee1212/Umbra-Reimagined#thanks";
 /// GitHub users who reported bugs (the README's « Thanks » list).
 const BUG_REPORTERS: &[&str] = &["antocaffa", "Danat3", "danielc1304", "DejaVuDarren", "dxrksin", "F1nty-tech", "gethetheh", "IMMENSE-BUILDER", "Itsdawid14", "knmaomao", "Mete682", "mitoisgrowing", "ppholl", "SifouByte", "tideter", "TotallyNotSeif", "worldwide22", "xoteqh", "zoyadzaka"];
 
@@ -110,9 +109,6 @@ fn nav_key(tab: Tab) -> &'static str {
 
 /// The PNG behind a `settings:<tab>` icon key (decoded on the icon thread).
 pub fn nav_png(key: &str) -> Option<&'static [u8]> {
-    if key == DISCORD_ICON {
-        return Some(include_bytes!("../assets/settings/discord.png"));
-    }
     NAV_ICONS.iter().find(|i| i.1 == key).map(|i| i.2)
 }
 
@@ -186,8 +182,8 @@ enum Label {
     Raw(&'static str),
     /// « Clock {n} ».
     Clock(usize),
-    /// The Discord row (its own table, `discord_label`).
-    Discord,
+    /// The credit to Lucent Obsidian (its own table, `credit_label`).
+    Credit,
     /// The per-screen bars section and its switch (`screens_text`).
     Screens,
     PerScreen,
@@ -205,7 +201,7 @@ impl Label {
             Label::Bi(fr, en) => lucent_core::i18n::bi(lang, fr, en).to_string(),
             Label::Raw(s) => s.to_string(),
             Label::Clock(n) => ui_fill(lang, "settings.clockN", &[("n", &(n + 1).to_string())]),
-            Label::Discord => discord_label(lang).to_string(),
+            Label::Credit => credit_label(lang).to_string(),
             Label::Screens => screens_text(lang, 0).to_string(),
             Label::PerScreen => screens_text(lang, 1).to_string(),
             Label::TrayIconSize => tray_size_text(lang, 0).to_string(),
@@ -261,26 +257,26 @@ fn screens_text(lang: Lang, which: usize) -> &'static str {
     t[which]
 }
 
-/// « Discord · every wallpaper from the video » in each language.
-fn discord_label(lang: Lang) -> &'static str {
+/// « A remake of Lucent Obsidian » in each language.
+fn credit_label(lang: Lang) -> &'static str {
     match lang {
-        Lang::Fr => "Discord · tous les fonds d'écran de la vidéo",
-        Lang::En => "Discord · every wallpaper from the video",
-        Lang::Es => "Discord · todos los fondos de pantalla del vídeo",
-        Lang::De => "Discord · alle Hintergrundbilder aus dem Video",
-        Lang::Tr => "Discord · videodaki tüm duvar kâğıtları",
-        Lang::Ar => "ديسكورد · كل خلفيات الشاشة من الفيديو",
-        Lang::Ja => "Discord · 動画に登場したすべての壁紙",
-        Lang::Pt => "Discord · todos os papéis de parede do vídeo",
-        Lang::It => "Discord · tutti gli sfondi del video",
-        Lang::Ru => "Discord · все обои из видео",
-        Lang::Uk => "Discord · усі шпалери з відео",
-        Lang::Ko => "Discord · 영상 속 모든 배경화면",
-        Lang::Zh => "Discord · 视频中的所有壁纸",
-        Lang::Nl => "Discord · alle achtergronden uit de video",
-        Lang::Fa => "دیسکورد · همهٔ تصاویر پس‌زمینهٔ ویدیو",
-        Lang::Pl => "Discord · wszystkie tapety z filmu",
-        Lang::He => "Discord · כל הרקעים מהסרטון",
+        Lang::Fr => "Un remake de Lucent Obsidian, merci à Ayoub-Yone",
+        Lang::En => "A remake of Lucent Obsidian, thanks to Ayoub-Yone",
+        Lang::Es => "Un remake de Lucent Obsidian, gracias a Ayoub-Yone",
+        Lang::De => "Ein Remake von Lucent Obsidian, danke an Ayoub-Yone",
+        Lang::Tr => "Lucent Obsidian'ın yeniden yapımı, teşekkürler Ayoub-Yone",
+        Lang::Ar => "إعادة صنع لـ Lucent Obsidian، شكرًا لـ Ayoub-Yone",
+        Lang::Ja => "Lucent Obsidian のリメイク。Ayoub-Yone に感謝します",
+        Lang::Pt => "Um remake do Lucent Obsidian, obrigado a Ayoub-Yone",
+        Lang::It => "Un remake di Lucent Obsidian, grazie ad Ayoub-Yone",
+        Lang::Ru => "Ремейк Lucent Obsidian, спасибо Ayoub-Yone",
+        Lang::Uk => "Ремейк Lucent Obsidian, дякуємо Ayoub-Yone",
+        Lang::Ko => "Lucent Obsidian의 리메이크, Ayoub-Yone에게 감사드립니다",
+        Lang::Zh => "Lucent Obsidian 的重制版，感谢 Ayoub-Yone",
+        Lang::Nl => "Een remake van Lucent Obsidian, dank aan Ayoub-Yone",
+        Lang::Fa => "بازسازی Lucent Obsidian، با سپاس از Ayoub-Yone",
+        Lang::Pl => "Remake Lucent Obsidian, podziękowania dla Ayoub-Yone",
+        Lang::He => "רימייק של Lucent Obsidian, תודה ל-Ayoub-Yone",
     }
 }
 
@@ -1547,12 +1543,10 @@ fn build() -> Table {
     b.row(Label::None, None, Ctl::Custom(Custom::Update));
     b.sec(Native(Text::DiagTitle), Some("report.snapshotHint"));
     b.row(Label::None, None, Ctl::Custom(Custom::Diagnostics));
-    b.sec(Raw("Lucent Obsidian"), None);
+    b.sec(Raw("Umbra Reimagined"), None);
+    b.row(Label::Credit, None, Ctl::Actions(&[(Raw("Lucent Obsidian"), Cmd::Url(ORIGINAL_URL)), (Raw("Ko-fi"), Cmd::Url(ORIGINAL_SUPPORT_URL))]));
     b.row(K("report.title"), Some("report.rowHint"), Ctl::Actions(&[(K("report.open"), Cmd::Url(ISSUES_URL))]));
-    b.row(K("settings.supportLabel"), Some("settings.supportHint"), Ctl::Actions(&[(Raw("Ko-fi"), Cmd::Url(SUPPORT_URL))]));
-    // The server holds every wallpaper seen in the Lucent video.
-    b.row(Label::Discord, None, Ctl::Actions(&[(Raw("discord.gg/y2U57CQ5CC"), Cmd::Url(DISCORD_URL))]));
-    b.row(Raw("GitHub"), None, Ctl::Actions(&[(Raw("github.com/Ayoub-Yone/Lucent-Obsidian"), Cmd::Url(GITHUB_URL))]));
+    b.row(Raw("GitHub"), None, Ctl::Actions(&[(Raw("github.com/XLDbee1212/Umbra-Reimagined"), Cmd::Url(GITHUB_URL))]));
     b.row(K("settings.thanks"), None, Ctl::Info(|_| BUG_REPORTERS.join(" · "), Some((K("report.open"), Cmd::Url(THANKS_URL)))));
     b.row(Native(Text::Credits), None, Ctl::Info(|_| "Orchard Core · BSD 3-Clause".into(), Some((K("report.open"), Cmd::Url(CREDITS_URL)))));
     b.t
@@ -1892,7 +1886,7 @@ impl SettingsPanel {
         let st = &mut self.st;
         let mut frame = self.panel.draw(&look, data, |ui, r| st.paint(ui, r, &mut s, data, &mut p, lang));
         frame.acts.append(&mut p.acts);
-        let title = lucent_core::i18n::ui_dyn(lang, "settings.title").unwrap_or("Lucent");
+        let title = lucent_core::i18n::ui_dyn(lang, "settings.title").unwrap_or("Umbra");
         self.access.update(title, &frame.a11y, self.panel.scale, self.panel.input.kb_focus);
         if frame.moving || p.changed || frame.wake.is_some_and(|w| w <= 0.0) {
             self.panel.redraw();
@@ -2187,7 +2181,7 @@ impl State {
         ui.quad(Quad::new(sb[0], sb[1], sb[2], sb[3], sink(&t, 0.16)).radius(RADIUS - 8.0).border(1.0, veil(&t, 0.08)));
         let pad = 14.0;
         let iw = sb[2] - 2.0 * pad;
-        let title = "Lucent";
+        let title = "Umbra";
         let ty = sb[1] + 28.0;
         let tw = ui.measure(title, 16.0, 700).min(iw);
         let tx = ui.at(sb, pad, tw);
@@ -2952,7 +2946,7 @@ impl State {
         };
         let aw = action.as_deref().map_or(0.0, |a| pill_w(ui, a, false) + 12.0);
         let tw = r[2] - aw;
-        let title = format!("Lucent Obsidian {}", crate::update::VERSION);
+        let title = format!("Umbra Reimagined {}", crate::update::VERSION);
         ui.label(&title, 13.0, 600, ui.at(r, 0.0, tw), tw, r[1] + 12.0, Align::Start, t.text);
         // Found by the background check: a green dot and « update available » after the version.
         if matches!(state, "available" | "downloading" | "verified" | "failed") {
@@ -3288,7 +3282,7 @@ mod tests {
             }
         }
         // Raw text is the same in every language: names only (French settings showed up in all of them).
-        let names: Vec<&str> = AI_ACCOUNTS.iter().map(|a| a.0).chain(OTHER_ACCOUNTS.iter().map(|a| a.0)).chain(["Lucent Obsidian", "Wi-Fi", "Bluetooth"]).collect();
+        let names: Vec<&str> = AI_ACCOUNTS.iter().map(|a| a.0).chain(OTHER_ACCOUNTS.iter().map(|a| a.0)).chain(["Umbra Reimagined", "Wi-Fi", "Bluetooth"]).collect();
         for l in tb.secs.iter().map(|s| s.title).chain(tb.rows.iter().map(|r| r.label)) {
             if let Label::Raw(text) = l {
                 assert!(names.contains(&text), "« {text} » is not translated");

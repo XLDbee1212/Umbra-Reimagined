@@ -299,7 +299,7 @@ fn save_pins() {
         .collect();
     if let Ok(json) = serde_json::to_string(&saved) {
         if let Err(err) = app.db().kv_set(PINS_KEY, &json) {
-            eprintln!("[lucent] could not save pinned clipboard items: {err}");
+            eprintln!("[umbra] could not save pinned clipboard items: {err}");
         }
     }
 }

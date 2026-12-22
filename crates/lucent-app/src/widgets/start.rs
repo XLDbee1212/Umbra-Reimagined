@@ -1875,17 +1875,6 @@ impl StartMenu {
             ui.act(Act::LucentSettings);
             ui.close_flyout = true;
         }
-        // Discord: the Lucent server (every wallpaper from the video).
-        let d = [ui.at(r, r[2] - 3.0 * QUICK - 8.0, QUICK), cy - QUICK / 2.0, QUICK, QUICK];
-        let d_hov = ui.ease_id(0x534D_4449, if ui.hovered(d) { 1.0 } else { 0.0 }, 18.0);
-        let d_prs = ui.ease_id(0x534D_444A, if ui.held(d) { 1.0 } else { 0.0 }, 28.0);
-        if ui.icon_button(d, ' ', 1.0, cx.theme.text, None) {
-            ui.act(Act::Open(crate::settings::DISCORD_URL.into()));
-            ui.close_flyout = true;
-        }
-        let k = 18.0 * (1.0 + 0.08 * d_hov - 0.09 * d_prs);
-        ui.app_icon(crate::settings::DISCORD_ICON, [d[0] + (d[2] - k) / 2.0, d[1] + (d[3] - k) / 2.0, k, k]);
-        let s = d;
         // The active profile (or « Profils »): opens the profiles row above the options.
         let label = cx.data.get("profiles").get("active").and_then(Value::as_str).map(str::to_string);
         let label = label.unwrap_or_else(|| super::folder::s(cx.lang, "Profils", "Profiles").to_string());

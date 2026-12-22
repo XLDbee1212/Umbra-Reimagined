@@ -113,7 +113,7 @@ pub fn switch_to(h: i64, icon: Option<[i32; 4]>) {
         win_key::may_take_foreground();
         if unsafe { IsIconic(hwnd(h)) }.as_bool() {
             if let Err(e) = genie::activate_window(h, icon) {
-                eprintln!("lucent-obsidian: switcher: {e}");
+                eprintln!("umbra: switcher: {e}");
             }
         } else {
             apps_enum::focus(unsafe { GetLastActivePopup(hwnd(h)) });
@@ -280,7 +280,7 @@ impl Switcher {
         let (card, n) = (self.panel.card_rect(), self.wins.len());
         let items = (0..n).filter(|i| !self.wins[*i].minimized).map(|i| (self.wins[i].hwnd, thumb_box(self.grid.cell_rect(card, i, n, self.rtl)).map(f64::from))).collect();
         if let Err(e) = window_previews::show_live(self.panel.hwnd.0 as isize, self.panel.scale, items) {
-            eprintln!("lucent-obsidian: switcher previews: {e}");
+            eprintln!("umbra: switcher previews: {e}");
         }
         self.panel.redraw();
     }
@@ -327,7 +327,7 @@ impl Switcher {
     fn close_at(&mut self, i: usize) {
         let w = self.wins.remove(i);
         if let Err(e) = apps_enum::close_window(w.hwnd) {
-            eprintln!("lucent-obsidian: switcher close: {e}");
+            eprintln!("umbra: switcher close: {e}");
         }
         if self.wins.is_empty() {
             self.close();

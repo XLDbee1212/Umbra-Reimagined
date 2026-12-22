@@ -117,12 +117,12 @@ mod tests {
         assert!(verify_signature(b"x", "%%%").is_err());
     }
 
-    /// A real Tauri release installer and its `.sig`, signed with the same key: the check accepts it and refuses it
+    /// A signed installer (`LUCENT_SIGNED_EXE`) and its `.sig`, from scripts/build-release.ps1 -Sign: the check accepts it and refuses it
     /// with one byte changed. `cargo test -p lucent-app live_signature -- --ignored`.
     #[test]
     #[ignore]
-    fn live_signature_of_a_signed_tauri_installer() {
-        let exe = std::env::var("LUCENT_SIGNED_EXE").unwrap_or_else(|_| "C:/BuildCache/wingloss/release/bundle/nsis/WinGlass_1.0.1_x64-setup.exe".into());
+    fn live_signature_of_a_signed_installer() {
+        let exe = std::env::var("LUCENT_SIGNED_EXE").expect("LUCENT_SIGNED_EXE: the signed installer");
         let mut bytes = std::fs::read(&exe).expect("signed installer");
         let sig = std::fs::read_to_string(format!("{exe}.sig")).expect(".sig");
         verify_signature(&bytes, &sig).expect("a genuine signature passes");

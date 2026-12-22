@@ -78,7 +78,7 @@ impl GpuFunnel {
             Ok(surface) => Some(GpuFunnel { surface: Some(surface), hwnd, origin: (l as f32, t as f32), win, icon, shown: Cell::new(false), p: Cell::new(0.0) }),
             Err(e) => {
                 lucent_core::perf::log(&format!("genie surface failed: {e}"));
-                eprintln!("lucent-obsidian: {e}, CPU genie");
+                eprintln!("umbra: {e}, CPU genie");
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }

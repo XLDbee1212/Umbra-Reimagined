@@ -52,7 +52,7 @@ static CACHE: Lazy<Mutex<HashMap<String, ProviderResult>>> = Lazy::new(|| Mutex:
 pub static CLIENT: Lazy<Client> = Lazy::new(|| {
     Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent(concat!("Lucent/", env!("CARGO_PKG_VERSION"), " (Windows)"))
+        .user_agent(concat!("Umbra/", env!("CARGO_PKG_VERSION"), " (Windows)"))
         .build()
         .expect("build HTTP client")
 });
@@ -1142,7 +1142,7 @@ pub fn add_local_event(db: &crate::storage::db::Db, title: &str, start: &str, en
         "allDay": false,
         "location": null,
         "url": null,
-        "calendar": "Lucent",
+        "calendar": "Umbra",
     }));
     // Past events are pruned so the list stays small.
     let cutoff = chrono::Utc::now() - chrono::Duration::days(30);
@@ -1246,10 +1246,10 @@ fn simulate(id: &str, settings: &Settings) -> Option<Value> {
         "dodo" => sim_revenue("Dodo Payments", 1180.0, goal),
         "datafast" => sim_revenue("DataFast", 2980.0, goal),
         "gmail" => json!({ "unread": 4, "today": 9, "account": "you@example.com" }),
-        "x" => json!({ "followers": 12480 + (wave(900.0, 0.0) * 8.0) as i64, "deltaToday": 37, "handle": "@lucent", "metric": "followers" }),
-        "youtube" => json!({ "followers": 48210, "deltaToday": 112, "handle": "lucent", "metric": "subscribers" }),
-        "instagram" => json!({ "followers": 9031, "deltaToday": 14, "handle": "@lucent", "metric": "followers" }),
-        "tiktok" => json!({ "followers": 23640, "deltaToday": 85, "handle": "@lucent", "metric": "followers" }),
+        "x" => json!({ "followers": 12480 + (wave(900.0, 0.0) * 8.0) as i64, "deltaToday": 37, "handle": "@umbra", "metric": "followers" }),
+        "youtube" => json!({ "followers": 48210, "deltaToday": 112, "handle": "umbra", "metric": "subscribers" }),
+        "instagram" => json!({ "followers": 9031, "deltaToday": 14, "handle": "@umbra", "metric": "followers" }),
+        "tiktok" => json!({ "followers": 23640, "deltaToday": 85, "handle": "@umbra", "metric": "followers" }),
         "github" => {
             let weeks: Vec<Vec<f64>> = (0..52)
                 .map(|w| (0..7).map(|d| {
@@ -1261,7 +1261,7 @@ fn simulate(id: &str, settings: &Settings) -> Option<Value> {
             let total: f64 = weeks.iter().flatten().sum();
             json!({ "login": "octocat", "weeks": weeks, "total": total, "notifications": 7, "notificationsMore": false })
         }
-        "leetcode" => json!({ "username": "lucent", "solved": 412, "easy": 160, "medium": 210, "hard": 42, "streak": 14, "maxStreak": 61 }),
+        "leetcode" => json!({ "username": "umbra", "solved": 412, "easy": 160, "medium": 210, "hard": 42, "streak": 14, "maxStreak": 61 }),
         "api_counter" => json!({ "value": 128400 + (Utc::now().timestamp() % 3600), "deltaToday": 2314, "label": settings.providers.api_counter_label }),
         "weather" => {
             let now = Local::now();

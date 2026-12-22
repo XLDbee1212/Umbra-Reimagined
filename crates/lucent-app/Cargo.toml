@@ -8,11 +8,11 @@ authors.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "lucent-obsidian"
+name = "umbra-reimagined"
 path = "src/main.rs"
 
 [build-dependencies]
-# Icon, manifest and version info (resources/lucent-obsidian.rc) through the Windows SDK's rc.exe.
+# Icon, manifest and version info (resources/umbra-reimagined.rc) through the Windows SDK's rc.exe.
 embed-resource = "3.0.12"
 
 [dependencies]

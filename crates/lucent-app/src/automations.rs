@@ -346,7 +346,7 @@ mod tests {
     fn a_new_song_is_announced_once() {
         let mut a = fresh();
         let song = |title: &str, status: &str| json!({ "title": title, "artist": "Nina", "status": status });
-        assert_eq!(a.track(&song("One", "Playing"), true), None, "already playing when Lucent started");
+        assert_eq!(a.track(&song("One", "Playing"), true), None, "already playing when Umbra started");
         assert_eq!(a.track(&song("Two", "Changing"), true), None);
         let t = a.track(&song("Two", "Playing"), true).expect("a new song");
         assert_eq!((t.title.as_str(), t.subtitle.as_deref()), ("Two", Some("Nina")));

@@ -132,13 +132,13 @@ mod tests {
     }
 }
 
-/// « Lucent links »: the Discord server and the GitHub page (releases, issues) one click away on the bar.
+/// « Umbra links »: this project's GitHub page and Lucent Obsidian's, the one it is a remake of.
 struct Links;
 
 impl DockWidget for Links {
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
         let cx = ui.cx;
-        let rows: [(&str, &str); 2] = [("Discord", crate::settings::DISCORD_URL), ("GitHub", crate::settings::GITHUB_URL)];
+        let rows: [(&str, &str); 2] = [("Umbra", crate::settings::GITHUB_URL), ("Lucent", crate::settings::ORIGINAL_URL)];
         let half = r[2] / 2.0;
         let s = 18.0;
         for (i, (name, url)) in rows.into_iter().enumerate() {
@@ -151,11 +151,7 @@ impl DockWidget for Links {
             }
             let cy = b[1] + b[3] / 2.0;
             let ix = if span == Span::One { b[0] + (b[2] - s) / 2.0 } else { ui.at(b, 8.0, s) };
-            if i == 0 {
-                ui.app_icon(crate::settings::DISCORD_ICON, [ix, cy - s / 2.0, s, s]);
-            } else {
-                super::brand::brand(ui, "github", ix, cy - s / 2.0, s);
-            }
+            super::brand::brand(ui, "github", ix, cy - s / 2.0, s);
             if span != Span::One {
                 let w = b[2] - 8.0 - s - 6.0 - 4.0;
                 ui.label(name, cx.size.small, 600, ui.at(b, 8.0 + s + 6.0, w), w, cy, Align::Start, cx.theme.text);

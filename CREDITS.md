@@ -1,8 +1,16 @@
 # Credits
 
+## Lucent Obsidian, by Ayoub-Yone
+
+Umbra Reimagined is a remake of [Lucent Obsidian](https://github.com/Ayoub-Yone/Lucent-Obsidian) by
+[@Ayoub-Yone](https://github.com/Ayoub-Yone), and is built on its code (MIT License, see [LICENSE](LICENSE)). The dock,
+the glass, the widgets, the themes and their stones come from that project and its contributors. Thank you.
+
+You can support the original author on [Ko-fi](https://ko-fi.com/ayoubyone).
+
 ## Orchard Core (concepts only)
 
-Lucent's module vocabulary borrows ideas from [Orchard Core](https://github.com/OrchardCMS/OrchardCore),
+Lucent's module vocabulary, which Umbra keeps, borrows ideas from [Orchard Core](https://github.com/OrchardCMS/OrchardCore),
 the open-source .NET CMS by the .NET Foundation and contributors, licensed under the BSD 3-Clause License
 ([LICENSE.txt](https://github.com/OrchardCMS/OrchardCore/blob/main/LICENSE.txt)).
 
@@ -15,7 +23,7 @@ Ideas taken, re-implemented from scratch:
 - **Declared capabilities per module** (Orchard module manifests): each widget lists what it reads or changes on
   the PC (`capabilities`), shown as badges in Settings › Modules.
 
-No Orchard Core source code, assets or text are included in Lucent.
+No Orchard Core source code, assets or text are included in Lucent or Umbra.
 
 ## Libraries
 

@@ -1,32 +1,30 @@
-; Lucent Obsidian: per-user NSIS installer (no admin, no WebView2: the app is one native exe).
-; Built by scripts/build-release.ps1, which passes /DVERSION=<x.y.z> /DEXE=<lucent-obsidian.exe> /DOUTFILE=<setup.exe>.
+; Umbra Reimagined: per-user NSIS installer (no admin, no WebView2: the app is one native exe).
+; Built by scripts/build-release.ps1, which passes /DVERSION=<x.y.z> /DEXE=<umbra-reimagined.exe> /DOUTFILE=<setup.exe>.
 ;
 ; Switches:  /S         silent (the in-app updater runs « /S /RELAUNCH »)
-;            /RELAUNCH  start Lucent Obsidian once installed
-;            /UPDATE    what Lucent 2.x's own updater passes (« /P /R /UPDATE /ARGS »): same as /S /RELAUNCH
-;            /WIPEDATA  (uninstaller only) also delete %APPDATA%\lucent, unless the Tauri Lucent is installed: it
-;                       shares that folder.
+;            /RELAUNCH  start Umbra Reimagined once installed
+;            /WIPEDATA  (uninstaller only) also delete %APPDATA%\umbra-reimagined
 ;
-; Upgrade and uninstall close a running copy with « lucent-obsidian.exe --quit »: WM_CLOSE to its sentinel, which
+; Upgrade and uninstall close a running copy with « umbra-reimagined.exe --quit »: WM_CLOSE to its sentinel, which
 ; restores the Windows taskbar first, then waits for it, its guardian and its Win key helper to end.
 ;
-; Lucent Obsidian replaces Lucent 2.x (and WinGloss / WinGlass, its former names): once the new exe is in place the old
-; app is uninstalled. Its %APPDATA% folder stays, and the first start copies the settings from it.
+; An installed Lucent Obsidian is closed, never uninstalled: only one of the two docks can run at a time. The first start
+; copies its settings from %APPDATA%\lucent-obsidian, which stays as it was.
 
 !ifndef VERSION
   !error "pass /DVERSION=x.y.z"
 !endif
 !ifndef EXE
-  !error "pass /DEXE=<path to lucent-obsidian.exe>"
+  !error "pass /DEXE=<path to umbra-reimagined.exe>"
 !endif
 !ifndef OUTFILE
-  !define OUTFILE "LucentObsidian_${VERSION}_x64-setup.exe"
+  !define OUTFILE "UmbraReimagined_${VERSION}_x64-setup.exe"
 !endif
 
-!define NAME "Lucent Obsidian"
-!define BIN "lucent-obsidian.exe"
-!define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\LucentObsidian"
-!define ICON "${__FILEDIR__}\..\..\crates\lucent-app\resources\lucent-obsidian.ico"
+!define NAME "Umbra Reimagined"
+!define BIN "umbra-reimagined.exe"
+!define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\UmbraReimagined"
+!define ICON "${__FILEDIR__}\..\..\crates\lucent-app\resources\umbra-reimagined.ico"
 
 Unicode true
 ManifestDPIAware true
@@ -42,8 +40,8 @@ BrandingText "${NAME} ${VERSION}"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "${NAME}"
 VIAddVersionKey "FileDescription" "${NAME} installer"
-VIAddVersionKey "CompanyName" "Ayoub-Yone"
-VIAddVersionKey "LegalCopyright" "MIT"
+VIAddVersionKey "CompanyName" "bee_1212"
+VIAddVersionKey "LegalCopyright" "MIT. Based on Lucent Obsidian by Ayoub-Yone."
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 
@@ -52,7 +50,6 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !include "FileFunc.nsh"
 !include "x64.nsh"
 !include "WinVer.nsh"
-!include "WordFunc.nsh"
 
 !define MUI_ICON "${ICON}"
 !define MUI_UNICON "${ICON}"
@@ -60,7 +57,6 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${BIN}"
 
 Var Relaunch
-Var DesktopLnk
 
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -100,65 +96,9 @@ Function .onInit
   ${IfNot} ${Errors}
     StrCpy $Relaunch 1
   ${EndIf}
-  ClearErrors
-  ${GetOptions} $0 "/UPDATE" $1
-  ${IfNot} ${Errors}
-    StrCpy $Relaunch 1
-    SetSilent silent
-  ${EndIf}
 FunctionEnd
 
-; Uninstall a per-user Lucent / WinGloss / WinGlass.
-!macro RETIRE OLD
-  ReadRegStr $R9 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${OLD}" "InstallLocation"
-  StrCpy $R8 $R9 1
-  ${If} $R8 == "$\""
-    StrCpy $R9 $R9 -1 1
-  ${EndIf}
-  ${If} ${FileExists} "$DESKTOP\${OLD}.lnk"
-    StrCpy $DesktopLnk 1
-  ${EndIf}
-  ${If} $R9 != ""
-  ${AndIf} $R9 != $INSTDIR
-  ${AndIf} ${FileExists} "$R9\uninstall.exe"
-    ; _?= makes it run in place, so ExecWait really waits; it then cannot delete itself.
-    ExecWait '"$R9\uninstall.exe" /S _?=$R9'
-    Delete "$R9\uninstall.exe"
-    RMDir "$R9"
-  ${EndIf}
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${OLD}"
-!macroend
-
-; The same for the .msi edition, installed for the whole PC: Windows asks for admin rights. Refused, it stays installed
-; but no longer starts with the session.
-Function RetireMsi
-  StrCpy $R1 0
-  ${Do}
-    EnumRegKey $R2 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall" $R1
-    ${If} $R2 == ""
-      ${Break}
-    ${EndIf}
-    IntOp $R1 $R1 + 1
-    ReadRegStr $R3 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\$R2" "DisplayName"
-    ReadRegStr $R4 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\$R2" "URLInfoAbout"
-    StrCpy $R5 $R2 1
-    ${If} $R5 == "{"
-    ${AndIf} $R4 != ""
-      ; The name alone could be somebody else's « Lucent »: the product page must be ours too.
-      ${WordFind} "$R4" "github.com/Ayoub-Yone/" "E+1{" $R6
-      ${IfNot} ${Errors}
-        ${If} $R3 == "Lucent"
-        ${OrIf} $R3 == "WinGloss"
-        ${OrIf} $R3 == "WinGlass"
-          ExecWait 'msiexec.exe /x $R2 /passive /norestart'
-        ${EndIf}
-      ${EndIf}
-      ClearErrors
-    ${EndIf}
-  ${Loop}
-FunctionEnd
-
-; Close whatever copy runs from any folder, Lucent 2.x included. The new exe does it (extracted under its own name, which is what --quit
+; Close whatever copy runs from any folder, Lucent included. The new exe does it (extracted under its own name, which is what --quit
 ; matches), so this also works when the installed one is missing or broken.
 Function CloseRunning
   InitPluginsDir
@@ -190,23 +130,14 @@ Section "Install"
     Abort
   ${EndIf}
 
-  StrCpy $DesktopLnk 0
-  !insertmacro RETIRE "Lucent"
-  !insertmacro RETIRE "WinGloss"
-  !insertmacro RETIRE "WinGlass"
-  Call RetireMsi
-
   WriteUninstaller "$INSTDIR\uninstall.exe"
-  ; Lucent replaces the taskbar by default: the shortcut starts it with --hide-taskbar (taken only once the dock is
+  ; Umbra replaces the taskbar by default: the shortcut starts it with --hide-taskbar (taken only once the dock is
   ; up, given back on every exit; Settings > Taskbar « Keep » leaves Windows' taskbar alone).
   CreateShortcut "$SMPROGRAMS\${NAME}.lnk" "$INSTDIR\${BIN}" "--hide-taskbar"
-  ${If} $DesktopLnk = 1
-    CreateShortcut "$DESKTOP\${NAME}.lnk" "$INSTDIR\${BIN}" "--hide-taskbar"
-  ${EndIf}
 
   WriteRegStr HKCU "${UNINSTKEY}" "DisplayName" "${NAME}"
   WriteRegStr HKCU "${UNINSTKEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${UNINSTKEY}" "Publisher" "Ayoub-Yone"
+  WriteRegStr HKCU "${UNINSTKEY}" "Publisher" "bee_1212"
   WriteRegStr HKCU "${UNINSTKEY}" "DisplayIcon" "$\"$INSTDIR\${BIN}$\""
   WriteRegStr HKCU "${UNINSTKEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTKEY}" "UninstallString" "$\"$INSTDIR\uninstall.exe$\""
@@ -233,7 +164,7 @@ Section "Uninstall"
   ; The administrator key helper (Settings > General), if it was turned on: Windows asks for admin rights. Never asked in a
   ; silent run.
   ${IfNot} ${Silent}
-  ${AndIf} ${FileExists} "$PROGRAMFILES64\Lucent Obsidian Keys\*.*"
+  ${AndIf} ${FileExists} "$PROGRAMFILES64\Umbra Reimagined Keys\*.*"
     ExecShellWait "runas" "$INSTDIR\${BIN}" "--lucent-admin-keys off"
   ${EndIf}
   Delete "$INSTDIR\${BIN}"
@@ -241,24 +172,19 @@ Section "Uninstall"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${NAME}.lnk"
   Delete "$DESKTOP\${NAME}.lnk"
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LucentObsidian"
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LucentOptimized"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "UmbraReimagined"
   DeleteRegKey HKCU "${UNINSTKEY}"
   ; The name Windows shows on the app's notifications (notify.rs).
-  DeleteRegKey HKCU "Software\Classes\AppUserModelId\com.ayoubyone.lucent-obsidian"
+  DeleteRegKey HKCU "Software\Classes\AppUserModelId\com.xldbee1212.umbra-reimagined"
   ; The graphics card asked for this exe (dxgi_capture.rs).
   DeleteRegValue HKCU "Software\Microsoft\DirectX\UserGpuPreferences" "$INSTDIR\${BIN}"
 
-  ; Settings, widgets and the taskbar state stay unless asked: an uninstall is not a reset. The shared « lucent » folder is the Tauri
-  ; Lucent's too, so it is kept while that one is installed.
+  ; Settings, widgets and the taskbar state stay unless asked: an uninstall is not a reset. The taskbar state and log are
+  ; in « lucent », which Lucent uses too: never touched.
   ${GetParameters} $0
   ClearErrors
   ${GetOptions} $0 "/WIPEDATA" $1
   ${IfNot} ${Errors}
-    RMDir /r "$APPDATA\lucent-obsidian"
-    ReadRegStr $2 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lucent" "InstallLocation"
-    ${If} $2 == ""
-      RMDir /r "$APPDATA\lucent"
-    ${EndIf}
+    RMDir /r "$APPDATA\umbra-reimagined"
   ${EndIf}
 SectionEnd

@@ -1,4 +1,4 @@
-# Lucent Obsidian -- genie animation measurement / dock behaviour check.
+# Umbra Reimagined -- genie animation measurement / dock behaviour check.
 #
 # Generated test helpers live here, under test/, per the project rule.
 #
@@ -22,17 +22,17 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $Exe) {
   $root = Split-Path $PSScriptRoot -Parent
-  $candidates = @((Join-Path $root 'target\release\lucent-obsidian.exe'))
+  $candidates = @((Join-Path $root 'target\release\umbra-reimagined.exe'))
   $config = Join-Path $root '.cargo\config.toml'
   if (Test-Path $config) {
     $m = Select-String -Path $config -Pattern '^\s*target-dir\s*=\s*"([^"]+)"'
-    if ($m) { $candidates += (Join-Path $m.Matches[0].Groups[1].Value 'release\lucent-obsidian.exe') }
+    if ($m) { $candidates += (Join-Path $m.Matches[0].Groups[1].Value 'release\umbra-reimagined.exe') }
   }
   $Exe = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 }
-if (-not $Exe -or -not (Test-Path $Exe)) { throw 'lucent-obsidian.exe not found: build it or pass -Exe <path>' }
+if (-not $Exe -or -not (Test-Path $Exe)) { throw 'umbra-reimagined.exe not found: build it or pass -Exe <path>' }
 $exe = $Exe
-$log = Join-Path $env:APPDATA 'lucent-obsidian\perf.log'
+$log = Join-Path $env:APPDATA 'umbra-reimagined\perf.log'
 Add-Type -Namespace W -Name U -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
 [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, IntPtr e);
@@ -89,7 +89,7 @@ function MinimizePaint {
 }
 
 if ($Mode -eq 'measure') {
-  Get-Process lucent-obsidian -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process umbra-reimagined -ErrorAction SilentlyContinue | Stop-Process -Force
   Start-Sleep -Seconds 2
   Remove-Item $log -Force -ErrorAction SilentlyContinue
   $env:LUCENT_PERF = '1'

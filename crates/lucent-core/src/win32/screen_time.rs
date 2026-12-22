@@ -122,7 +122,7 @@ pub fn start(app: HostRef) {
                         pending.drain().map(|((d, h, a, dm), s)| (d, h, a, dm, s)).collect();
                     let db = app.db();
                     if let Err(err) = db.add_screen_time(&entries) {
-                        eprintln!("[lucent] screen time flush failed: {err}");
+                        eprintln!("[umbra] screen time flush failed: {err}");
                     }
                     last_flush = Instant::now();
                 }
@@ -133,6 +133,6 @@ pub fn start(app: HostRef) {
             }
         })
     {
-        super::exit_log(&format!("[lucent] spawn screen time sampler failed: {err}"));
+        super::exit_log(&format!("[umbra] spawn screen time sampler failed: {err}"));
     }
 }
