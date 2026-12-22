@@ -38,6 +38,9 @@ strip = false
 
 # The installer's build (scripts/build-release.ps1): release, optimized for size like src-tauri's release profile.
 # Day-to-day `--release` builds keep opt-level 3.
+# Built on every core and without a second pass over the libraries (LTO): minutes faster for a slightly larger exe.
 [profile.dist]
 inherits = "release"
 opt-level = "z"
+lto = false
+codegen-units = 16
