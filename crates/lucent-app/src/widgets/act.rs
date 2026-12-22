@@ -90,6 +90,8 @@ pub enum Act {
     Setup(String),
     /// Replace the administrator key helper set up by an older Lucent (answered as `admin:update`).
     UpdateAdminKeys,
+    /// Put back the config that the last import replaced (answered as `config:undo`).
+    UndoConfig,
     /// Open an AI provider's official CLI sign-in and watch for its credentials (`accounts::start_login`).
     SignIn(&'static str),
     ClearRam,
@@ -873,6 +875,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::Refresh(id) => refresh(host, rt, &id),
         Act::Setup(id) => emit("open:setup", Value::String(id)),
         Act::UpdateAdminKeys => emit("admin:update", Value::Null),
+        Act::UndoConfig => emit("config:undo", Value::Null),
         Act::SignIn(id) => match lucent_core::providers::accounts::start_login(host, id) {
             Ok(watch) => drop(rt.spawn(watch)),
             Err(e) => report("sign in", Err(e)),

@@ -174,9 +174,9 @@ enum UserEvent {
     /// An Alt+Tab key, the windows when it opens the switcher, and when it came.
     AltTab(win_key::AltKey, Option<Vec<switcher::Win>>, Instant),
     /// User picked a destination JSON file for portable layout/config export.
-    PortableExport(std::path::PathBuf),
+    ConfigExport(std::path::PathBuf),
     /// User picked a source JSON file for portable layout/config import.
-    PortableImport(std::path::PathBuf),
+    ConfigImport(std::path::PathBuf),
 }
 
 impl From<shell::Event> for UserEvent {
@@ -3628,28 +3628,27 @@ impl App {
                 self.edit_bar = previous;
             }
             settings::Do::PreviewTray => self.open_tray_preview(),
-            settings::Do::ExportLayout(hwnd) => {
-                // Run the Win32 IFileSaveDialog off the winit event loop so the UI stays responsive.
+            settings::Do::ExportConfig(hwnd) => {
+                // The dialog blocks: off the UI thread.
                 let proxy = self.proxy.clone();
-                let title = lucent_core::i18n::bi(self.lang, "Exporter la disposition Umbra", "Export Umbra layout").to_string();
+                let title = settings::config_text(self.lang, 3).trim_end_matches('…');
                 let _ = std::thread::Builder::new().name("lucent-export-dialog".into()).spawn(move || {
-                    match overlay::pick_save(hwnd, &title, "umbra-layout.json") {
+                    match overlay::pick_save(hwnd, title, "umbra-config.json") {
                         Ok(Some(path)) => {
-                            let _ = proxy.send_event(UserEvent::PortableExport(path));
+                            let _ = proxy.send_event(UserEvent::ConfigExport(path));
                         }
                         Ok(None) => {}
                         Err(err) => lucent_core::win32::exit_log(&format!("umbra: export dialog failed: {err}")),
                     }
                 });
             }
-            settings::Do::ImportLayout(hwnd) => {
-                // Run the Win32 IFileOpenDialog off the winit event loop so the UI stays responsive.
+            settings::Do::ImportConfig(hwnd) => {
                 let proxy = self.proxy.clone();
-                let title = lucent_core::i18n::bi(self.lang, "Importer une disposition Umbra", "Import Umbra layout").to_string();
+                let title = settings::config_text(self.lang, 4).trim_end_matches('…');
                 let _ = std::thread::Builder::new().name("lucent-import-dialog".into()).spawn(move || {
-                    match overlay::pick_json(hwnd, &title) {
+                    match overlay::pick_json(hwnd, title) {
                         Ok(Some(path)) => {
-                            let _ = proxy.send_event(UserEvent::PortableImport(path));
+                            let _ = proxy.send_event(UserEvent::ConfigImport(path));
                         }
                         Ok(None) => {}
                         Err(err) => lucent_core::win32::exit_log(&format!("umbra: import dialog failed: {err}")),
@@ -3657,6 +3656,92 @@ impl App {
                 });
             }
         }
+    }
+
+    /// The whole config to `path`, as it is now (a change still waiting to be saved included).
+    fn export_config(&mut self, path: &std::path::Path) -> Result<(), String> {
+        use lucent_core::storage::portable;
+        self.save_settings();
+        let pins = serde_json::to_value(apps_enum::pins()).ok();
+        portable::export_to_file(self.host.db(), path, pins, &portable::Place::here()).map(drop)
+    }
+
+    /// The config that the last import replaced.
+    fn config_before() -> std::path::PathBuf {
+        lucent_core::storage::db::data_dir().join("config-before-import.json")
+    }
+
+    /// Take the config in `path` and show it at once. `undo`: it is the one from before, coming back.
+    fn import_config(&mut self, event_loop: &ActiveEventLoop, path: &std::path::Path, undo: bool) {
+        use lucent_core::storage::portable;
+        let backup_dir = lucent_core::storage::db::data_dir();
+        let before = if undo { Ok(()) } else { self.export_config(&App::config_before()) };
+        let done = before.and_then(|()| portable::import_from_file(self.host.db(), path, Some(&backup_dir), &portable::Place::here()));
+        let report = match done {
+            Ok(r) => r,
+            Err(err) => {
+                let title = lucent_core::i18n::bi(self.lang, "Échec de l'import", "Import failed");
+                return self.toast(event_loop, toast::Toast::new("config-import", "warning", title, Some(err)));
+            }
+        };
+        // Every setting, screen, pin list, widget and Start note again, without a restart.
+        let db = self.host.db();
+        self.screen_settings = db.kv_get("screen_settings").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+        let new_settings = Settings::load(db);
+        let shared_layout = widgets::layout(db.kv_get("layout").as_deref(), &new_settings.disabled_modules);
+        let start: Option<Vec<serde_json::Value>> = db.kv_get("start_pins").and_then(|j| serde_json::from_str(&j).ok());
+        let pinned = db.kv_get(pinned::KV).map(|j| pinned::parse(&j)).unwrap_or_default();
+        let floating = db.kv_get("floating_pictures").map(|j| floating::parse(&j)).unwrap_or_default();
+        let island = db.kv_get(KV_ISLAND).filter(|j| !j.trim().is_empty()).and_then(|j| widgets::layout(Some(&j), &[]).into_iter().find(|it| it.widget == "media"));
+        let looks = presets::load(db);
+        let setup_notes: Vec<String> = ["media-frame:", "folder:"].iter().flat_map(|p| db.notes_prefix(p)).map(|(id, _)| id).collect();
+        apps_enum::load_pins(db);
+        self.pinned.clear();
+        self.floaters.clear();
+        self.island = None;
+        self.island_item = island;
+        self.edit_bar = 0;
+        self.layout = shared_layout;
+        self.apply_settings(event_loop, new_settings, false);
+        for saved in pinned {
+            self.open_pinned(event_loop, &saved);
+        }
+        for saved in floating {
+            self.open_floater(event_loop, &saved);
+        }
+        self.sync_demand();
+        let layouts: Vec<Vec<widgets::Item>> = self.bars.iter().map(|b| self.layout_of(&b.monitor)).collect();
+        for (bar, l) in self.bars.iter_mut().zip(layouts) {
+            bar.dock.reload_layout(l);
+            bar.sync_capture();
+            bar.force();
+        }
+        self.set_start_list(start);
+        for id in lucent_core::storage::profiles::NOTE_KEYS.into_iter().map(String::from).chain(setup_notes) {
+            self.runner.send(Act::LoadNote(id));
+        }
+        self.runner.send(Act::LoadProfiles);
+        if let Some(panel) = &mut self.settings_panel {
+            panel.set_presets(looks);
+        }
+        lucent_core::diagnostics::action("settings", if undo { "config import undone" } else { "config imported" });
+        if undo {
+            return self.toast(event_loop, toast::Toast::new("config-import", "success", settings::config_text(self.lang, 8), None));
+        }
+        let left_out = report.skipped_missing_paths.len();
+        let sub = if left_out == 0 {
+            path.display().to_string()
+        } else {
+            lucent_core::i18n::bi(self.lang, "Éléments absents de ce PC ignorés : {n}", "Items missing on this PC left out: {n}").replace("{n}", &left_out.to_string())
+        };
+        let t = toast::Toast {
+            action_label: Some(settings::config_text(self.lang, 7).into()),
+            action: Some(toast::ToastAction::Window { label: "config-undo".into() }),
+            secondary_label: Some(i18n::ui(self.lang, "common.dismiss").to_string()),
+            secondary_action: Some(toast::ToastAction::Dismiss),
+            ..toast::Toast::new("config-import", "success", settings::config_text(self.lang, 6), Some(sub))
+        };
+        self.toast(event_loop, t.lasting(30_000));
     }
 
     /// New settings from Settings (`save`: written shortly, a slider drag is one write) or from a widget (saved
@@ -4648,67 +4733,15 @@ impl ApplicationHandler<UserEvent> for App {
                     bar.redraw();
                 }
             }
-            UserEvent::PortableExport(path) => {
-                match lucent_core::storage::portable::export_to_file(self.host.db(), &path) {
-                    Ok(_) => {
-                        let title = lucent_core::i18n::bi(self.lang, "Disposition exportée", "Layout exported");
-                        self.toast(event_loop, toast::Toast::new("portable-export", "success", title, Some(path.display().to_string())));
-                    }
-                    Err(err) => {
-                        let title = lucent_core::i18n::bi(self.lang, "Échec de l'export", "Export failed");
-                        self.toast(event_loop, toast::Toast::new("portable-export", "warning", title, Some(err)));
-                    }
-                }
+            UserEvent::ConfigExport(path) => {
+                let t = match self.export_config(&path) {
+                    Ok(()) => toast::Toast::new("config-export", "success", settings::config_text(self.lang, 5), Some(path.display().to_string())),
+                    Err(err) => toast::Toast::new("config-export", "warning", lucent_core::i18n::bi(self.lang, "Échec de l'export", "Export failed"), Some(err)),
+                };
+                self.toast(event_loop, t);
             }
-            UserEvent::PortableImport(path) => {
-                let backup_dir = lucent_core::storage::db::data_dir();
-                match lucent_core::storage::portable::import_from_file(self.host.db(), &path, Some(&backup_dir)) {
-                    Ok(report) => {
-                        // Reload every setting, per-screen layout, pin list, and Start note live without restart.
-                        let db = self.host.db();
-                        self.screen_settings = db.kv_get("screen_settings").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
-                        let new_settings = Settings::load(db);
-                        let shared_layout = widgets::layout(db.kv_get("layout").as_deref(), &new_settings.disabled_modules);
-                        let start: Option<Vec<serde_json::Value>> = db.kv_get("start_pins").and_then(|j| serde_json::from_str(&j).ok());
-                        let imported_pinned = db.kv_get(pinned::KV).map(|j| pinned::parse(&j)).unwrap_or_default();
-                        let imported_island = db.kv_get(KV_ISLAND).filter(|j| !j.trim().is_empty()).and_then(|j| widgets::layout(Some(&j), &[]).into_iter().find(|it| it.widget == "media"));
-                        apps_enum::load_pins(db);
-                        self.pinned.clear();
-                        self.pinned_pending = imported_pinned;
-                        self.island = None;
-                        self.island_item = imported_island;
-                        self.edit_bar = 0;
-                        self.layout = shared_layout;
-                        self.apply_settings(event_loop, new_settings, false);
-                        for saved in std::mem::take(&mut self.pinned_pending) {
-                            self.open_pinned(event_loop, &saved);
-                        }
-                        self.sync_demand();
-                        let layouts: Vec<Vec<widgets::Item>> = self.bars.iter().map(|b| self.layout_of(&b.monitor)).collect();
-                        for (bar, l) in self.bars.iter_mut().zip(layouts) {
-                            bar.dock.reload_layout(l);
-                            bar.sync_capture();
-                            bar.force();
-                        }
-                        self.set_start_list(start);
-                        for k in lucent_core::storage::profiles::NOTE_KEYS {
-                            self.runner.send(Act::LoadNote(k.into()));
-                        }
-                        let title = lucent_core::i18n::bi(self.lang, "Disposition importée", "Layout imported");
-                        let sub = if report.skipped_missing_paths.is_empty() {
-                            Some(path.display().to_string())
-                        } else {
-                            let n = report.skipped_missing_paths.len();
-                            Some(lucent_core::i18n::bi(self.lang, "Éléments absents de ce PC ignorés : {n}", "Items missing on this PC left out: {n}").replace("{n}", &n.to_string()))
-                        };
-                        self.toast(event_loop, toast::Toast::new("portable-import", "success", title, sub));
-                    }
-                    Err(err) => {
-                        let title = lucent_core::i18n::bi(self.lang, "Échec de l'import", "Import failed");
-                        self.toast(event_loop, toast::Toast::new("portable-import", "warning", title, Some(err)));
-                    }
-                }
-            }
+            UserEvent::ConfigImport(path) => self.import_config(event_loop, &path, false),
+            UserEvent::Data(topic, _) if topic == "config:undo" => self.import_config(event_loop, &App::config_before(), true),
             UserEvent::Data(topic, v) if topic == "widget:add" => {
                 // From the search: the picker's « + », at the end of the dock in the widget's default size.
                 let Some(d) = v.as_str().and_then(picker::def) else { return };

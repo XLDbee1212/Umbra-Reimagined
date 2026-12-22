@@ -374,6 +374,7 @@ impl Toasts {
                 Some(Some(ToastAction::Open { target })) => ui.act(Act::OpenTarget(target)),
                 Some(Some(ToastAction::Window { label })) if label == "settings" => ui.act(Act::LucentSettings),
                 Some(Some(ToastAction::Window { label })) if label == "admin-keys" => ui.act(Act::UpdateAdminKeys),
+                Some(Some(ToastAction::Window { label })) if label == "config-undo" => ui.act(Act::UndoConfig),
                 _ => {}
             }
             // Any click on the card ends it (the buttons included, once they ran).

@@ -337,6 +337,22 @@ impl Db {
         tx.commit()
     }
 
+    /// Write values and notes and drop keys as one change (a config import).
+    pub fn apply(&self, set: &[(String, String)], drop: &[String], notes: &[(String, String)]) -> rusqlite::Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        for key in drop {
+            tx.execute("DELETE FROM kv WHERE key = ?1", params![key])?;
+        }
+        for (key, value) in set {
+            Self::write_kv(&tx, key, value)?;
+        }
+        for (id, content) in notes {
+            Self::write_note(&tx, id, content)?;
+        }
+        tx.commit()
+    }
+
     /// Reads all key/value entries whose key starts with `prefix` in lexicographic order.
     pub fn kv_prefix(&self, prefix: &str) -> Vec<(String, String)> {
         let conn = self.conn.lock();
@@ -382,13 +398,29 @@ impl Db {
             .unwrap_or_default()
     }
 
-    pub fn save_note(&self, note_id: &str, content: &str) -> rusqlite::Result<()> {
+    /// Every note whose id starts with `prefix`.
+    pub fn notes_prefix(&self, prefix: &str) -> Vec<(String, String)> {
         let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare("SELECT note_id, content FROM notes WHERE substr(note_id, 1, length(?1)) = ?1 ORDER BY note_id") else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![prefix], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    fn write_note(conn: &Connection, id: &str, content: &str) -> rusqlite::Result<usize> {
         conn.execute(
             "INSERT INTO notes(note_id, content, updated_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(note_id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at",
-            params![note_id, content, now_ts()],
-        )?;
+            params![id, content, now_ts()],
+        )
+    }
+
+    pub fn save_note(&self, note_id: &str, content: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock();
+        Self::write_note(&conn, note_id, content)?;
         Ok(())
     }
 

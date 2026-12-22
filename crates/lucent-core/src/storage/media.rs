@@ -9,7 +9,7 @@ use super::db::data_dir;
 /// Larger files are refused: an animated wallpaper-sized GIF in a 46 px tile is wasted RAM.
 pub const MAX_BYTES: usize = 25 * 1024 * 1024;
 
-fn dir() -> PathBuf {
+pub fn dir() -> PathBuf {
     data_dir().join("widget_media")
 }
 

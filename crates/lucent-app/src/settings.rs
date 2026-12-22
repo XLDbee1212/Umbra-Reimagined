@@ -184,6 +184,8 @@ enum Label {
     Clock(usize),
     /// The credit to Lucent Obsidian (its own table, `credit_label`).
     Credit,
+    /// Config export and import (`config_text`).
+    Config(usize),
     /// The per-screen bars section and its switch (`screens_text`).
     Screens,
     PerScreen,
@@ -202,6 +204,7 @@ impl Label {
             Label::Raw(s) => s.to_string(),
             Label::Clock(n) => ui_fill(lang, "settings.clockN", &[("n", &(n + 1).to_string())]),
             Label::Credit => credit_label(lang).to_string(),
+            Label::Config(n) => config_text(lang, n).to_string(),
             Label::Screens => screens_text(lang, 0).to_string(),
             Label::PerScreen => screens_text(lang, 1).to_string(),
             Label::TrayIconSize => tray_size_text(lang, 0).to_string(),
@@ -257,6 +260,30 @@ fn screens_text(lang: Lang, which: usize) -> &'static str {
     t[which]
 }
 
+/// Config export and import: 0 section, 1 row, 2 hint, 3 export, 4 import, 5 exported, 6 imported, 7 undo, 8 undone.
+pub fn config_text(lang: Lang, which: usize) -> &'static str {
+    let t: [&str; 9] = match lang {
+        Lang::Fr => ["Configuration", "Tout dans un fichier", "Réglages, épingles, widgets, images et styles enregistrés. Vos comptes, connexions, notes et lieux restent sur ce PC.", "Exporter…", "Importer…", "Configuration exportée", "Configuration importée", "Annuler", "Configuration précédente rétablie"],
+        Lang::En => ["Config", "Everything in one file", "Settings, pins, widgets, pictures and saved looks. Your accounts, sign-ins, notes and places stay on this PC.", "Export…", "Import…", "Config exported", "Config imported", "Undo", "Your previous config is back"],
+        Lang::Es => ["Configuración", "Todo en un archivo", "Ajustes, anclados, widgets, imágenes y estilos guardados. Tus cuentas, inicios de sesión, notas y lugares se quedan en este PC.", "Exportar…", "Importar…", "Configuración exportada", "Configuración importada", "Deshacer", "Se restauró la configuración anterior"],
+        Lang::De => ["Konfiguration", "Alles in einer Datei", "Einstellungen, Angeheftetes, Widgets, Bilder und gespeicherte Stile. Konten, Anmeldungen, Notizen und Orte bleiben auf diesem PC.", "Exportieren…", "Importieren…", "Konfiguration exportiert", "Konfiguration importiert", "Rückgängig", "Vorherige Konfiguration wiederhergestellt"],
+        Lang::Tr => ["Yapılandırma", "Her şey tek dosyada", "Ayarlar, sabitlenenler, widget'lar, resimler ve kayıtlı görünümler. Hesaplarınız, oturumlarınız, notlarınız ve konumlarınız bu bilgisayarda kalır.", "Dışa aktar…", "İçe aktar…", "Yapılandırma dışa aktarıldı", "Yapılandırma içe aktarıldı", "Geri al", "Önceki yapılandırma geri geldi"],
+        Lang::Ar => ["الإعداد الكامل", "كل شيء في ملف واحد", "الإعدادات والعناصر المثبتة والأدوات والصور والأنماط المحفوظة. تبقى حساباتك وتسجيلات الدخول والملاحظات والأماكن على هذا الكمبيوتر.", "تصدير…", "استيراد…", "تم تصدير الإعداد", "تم استيراد الإعداد", "تراجع", "تمت استعادة الإعداد السابق"],
+        Lang::Ja => ["構成", "すべてを 1 つのファイルに", "設定、ピン留め、ウィジェット、画像、保存した外観。アカウント、サインイン、メモ、場所はこの PC に残ります。", "エクスポート…", "インポート…", "構成をエクスポートしました", "構成をインポートしました", "元に戻す", "以前の構成に戻しました"],
+        Lang::Pt => ["Configuração", "Tudo num só ficheiro", "Definições, itens fixados, widgets, imagens e estilos guardados. As suas contas, sessões, notas e locais ficam neste PC.", "Exportar…", "Importar…", "Configuração exportada", "Configuração importada", "Anular", "A configuração anterior foi reposta"],
+        Lang::It => ["Configurazione", "Tutto in un file", "Impostazioni, elementi fissati, widget, immagini e stili salvati. Account, accessi, note e luoghi restano su questo PC.", "Esporta…", "Importa…", "Configurazione esportata", "Configurazione importata", "Annulla", "Configurazione precedente ripristinata"],
+        Lang::Ru => ["Конфигурация", "Всё в одном файле", "Настройки, закреплённые приложения, виджеты, изображения и сохранённые стили. Учётные записи, входы, заметки и места остаются на этом ПК.", "Экспорт…", "Импорт…", "Конфигурация экспортирована", "Конфигурация импортирована", "Отменить", "Прежняя конфигурация восстановлена"],
+        Lang::Uk => ["Конфігурація", "Усе в одному файлі", "Налаштування, закріплені програми, віджети, зображення та збережені стилі. Облікові записи, входи, нотатки й місця залишаються на цьому ПК.", "Експорт…", "Імпорт…", "Конфігурацію експортовано", "Конфігурацію імпортовано", "Скасувати", "Попередню конфігурацію відновлено"],
+        Lang::Ko => ["구성", "모든 것을 파일 하나로", "설정, 고정 항목, 위젯, 사진, 저장한 모양. 계정, 로그인, 메모, 위치는 이 PC에 남습니다.", "내보내기…", "가져오기…", "구성을 내보냈습니다", "구성을 가져왔습니다", "실행 취소", "이전 구성으로 되돌렸습니다"],
+        Lang::Zh => ["配置", "全部保存在一个文件中", "设置、固定项、小组件、图片和已保存的外观。您的帐户、登录信息、便笺和位置会留在这台电脑上。", "导出…", "导入…", "配置已导出", "配置已导入", "撤消", "已恢复之前的配置"],
+        Lang::Nl => ["Configuratie", "Alles in één bestand", "Instellingen, vastgemaakte items, widgets, afbeeldingen en opgeslagen stijlen. Je accounts, aanmeldingen, notities en plaatsen blijven op deze pc.", "Exporteren…", "Importeren…", "Configuratie geëxporteerd", "Configuratie geïmporteerd", "Ongedaan maken", "Je vorige configuratie is terug"],
+        Lang::Fa => ["پیکربندی", "همه چیز در یک فایل", "تنظیمات، سنجاق‌ها، ابزارک‌ها، تصویرها و ظاهرهای ذخیره‌شده. حساب‌ها، ورودها، یادداشت‌ها و مکان‌های شما روی همین رایانه می‌مانند.", "صدور…", "وارد کردن…", "پیکربندی صادر شد", "پیکربندی وارد شد", "واگرد", "پیکربندی قبلی بازگردانده شد"],
+        Lang::Pl => ["Konfiguracja", "Wszystko w jednym pliku", "Ustawienia, przypięte elementy, widżety, obrazy i zapisane style. Konta, logowania, notatki i miejsca pozostają na tym komputerze.", "Eksportuj…", "Importuj…", "Konfiguracja wyeksportowana", "Konfiguracja zaimportowana", "Cofnij", "Przywrócono poprzednią konfigurację"],
+        Lang::He => ["תצורה", "הכול בקובץ אחד", "הגדרות, נעיצות, ווידג'טים, תמונות ומראות שמורים. החשבונות, ההתחברויות, הפתקים והמקומות שלך נשארים במחשב הזה.", "ייצוא…", "ייבוא…", "התצורה יוצאה", "התצורה יובאה", "ביטול", "התצורה הקודמת שוחזרה"],
+    };
+    t[which]
+}
+
 /// « A remake of Lucent Obsidian » in each language.
 fn credit_label(lang: Lang) -> &'static str {
     match lang {
@@ -308,8 +335,8 @@ enum Cmd {
     ResetHistory,
     Url(&'static str),
     DataFolder,
-    ExportLayout,
-    ImportLayout,
+    ExportConfig,
+    ImportConfig,
     StartImage,
     UseWindowsLogo,
     ResetStartImage,
@@ -1152,6 +1179,8 @@ fn build() -> Table {
     b.row(K("settings.startMenuExpanded"), Some("settings.startMenuExpandedHint"), toggle!(start_menu_expanded));
     b.row(K("settings.startMenuCentered"), Some("settings.startMenuCenteredHint"), toggle!(start_menu_centered));
     b.row(K("settings.searchExesFirst"), Some("settings.searchExesFirstHint"), toggle!(search_exes_first));
+    b.sec(Label::Config(0), None);
+    b.row(Label::Config(1), None, Ctl::Actions(&[(Label::Config(3), Cmd::ExportConfig), (Label::Config(4), Cmd::ImportConfig)]));
 
     // ------------------------------------------------ Appearance
     b.tab = Tab::Appearance;
@@ -1522,15 +1551,6 @@ fn build() -> Table {
     b.sec(K("settings.data"), None);
     b.row(K("settings.pollMinutes"), None, Ctl::Text(number!("5", 1, 120, u32, providers.poll_minutes)));
     b.row(K("settings.storage"), Some("settings.storageHint"), Ctl::Info(|_| data_dir(), Some((K("report.open"), Cmd::DataFolder))));
-    // Portable JSON layout/config export & import using native COM file dialogs.
-    b.row(
-        Label::Bi("Sauvegarde portable", "Portable layout backup"),
-        None,
-        Ctl::Actions(&[
-            (Label::Bi("Exporter…", "Export layout…"), Cmd::ExportLayout),
-            (Label::Bi("Importer…", "Import layout…"), Cmd::ImportLayout),
-        ]),
-    );
     // shortcut: the capture status is the core's English diagnostic line, as in the Tauri app.
     b.row(K("settings.glassCapture"), Some("settings.glassCaptureHint"), Ctl::Info(|_| graphics::status(), None));
     b.sec(K("settings.safety"), None);
@@ -1624,9 +1644,9 @@ pub enum Do {
     Layout(Vec<Item>),
     Preset(String, Option<Box<Settings>>),
     /// Portable JSON layout/settings export dialog request (owner HWND).
-    ExportLayout(isize),
+    ExportConfig(isize),
     /// Portable JSON layout/settings import dialog request (owner HWND).
-    ImportLayout(isize),
+    ImportConfig(isize),
     /// « Install and restart »: the verified installer.
     Install(std::path::PathBuf),
     /// Open (and keep open) the real Hidden Icons flyout on the dock while adjusting its icon size.
@@ -2302,6 +2322,9 @@ impl State {
         if matches!(row.label, Label::Bi(_, "Glass notch over games")) {
             return Some((lucent_core::i18n::bi(lang, "Réduit un peu les images par seconde, et NVIDIA ne peut plus enregistrer le jeu", "Lowers the frame rate a little, and NVIDIA can no longer record the game").to_string(), false));
         }
+        if matches!(row.label, Label::Config(_)) {
+            return Some((config_text(lang, 2).to_string(), false));
+        }
         row.hint.map(|h| (tr(lang, h).to_string(), false))
     }
 
@@ -2761,8 +2784,8 @@ impl State {
             Cmd::ResetHistory => p.cmds.push(Do::ResetHistory),
             Cmd::Url(u) => p.acts.push(Act::Open(u.into())),
             Cmd::DataFolder => p.acts.push(Act::Open(data_dir())),
-            Cmd::ExportLayout => p.cmds.push(Do::ExportLayout(self.hwnd)),
-            Cmd::ImportLayout => p.cmds.push(Do::ImportLayout(self.hwnd)),
+            Cmd::ExportConfig => p.cmds.push(Do::ExportConfig(self.hwnd)),
+            Cmd::ImportConfig => p.cmds.push(Do::ImportConfig(self.hwnd)),
             Cmd::StartImage => p.acts.push(Act::StartImage(self.hwnd, tr(lang, "startbtn.change").trim_end_matches('…').to_string())),
             Cmd::UseWindowsLogo | Cmd::ResetStartImage => p.changed |= s.use_builtin_start_icon(cmd == Cmd::UseWindowsLogo),
             Cmd::Forget(name) => p.acts.push(Act::Secret(name, String::new())),

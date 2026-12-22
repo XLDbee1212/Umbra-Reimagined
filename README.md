@@ -24,6 +24,7 @@ A glass bar that replaces the Windows 10 and 11 taskbar (x64), written as one na
 - **File Shelf.** Drop files directly on the shelf to keep them one click away.
 - **Games.** The bar hides in front of a game and gives its memory back while you play.
 - **Your look.** Thirteen themes in glass, stone and plain colours, your own picture or GIF as the Start button or as an app's icon, a bar on any edge and on every screen.
+- **Your config in one file.** Export everything you set up (settings, pins, widgets, pictures, saved looks) and import it on another PC, or give it to a friend: Settings, General, Config. Accounts, sign-ins, notes and places are never in the file.
 - Pinned and open apps, search, calendar, weather, prayer times, system stats, clipboard history and the other widgets of Lucent Obsidian.
 
 ![The themes of Umbra Reimagined](docs/themes.jpg)
